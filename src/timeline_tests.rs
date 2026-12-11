@@ -61,7 +61,10 @@ async fn channel_only_range_resolution_has_no_synthetic_account_or_irc_visits() 
 }
 
 async fn timeline(store: &Store, query: TimelineQuery) -> Timeline {
-    store.timeline_at(query, at("01:00:00")).await.unwrap()
+    store
+        .timeline_at(query, at("01:00:00"), RangePolicy::Evidence)
+        .await
+        .unwrap()
 }
 
 async fn broadcast(store: &Store) {
@@ -500,10 +503,13 @@ async fn disjoint_broadcast_range_returns_ordered_empty_window_and_ignores_offli
         &store,
         TimelineQuery {
             broadcast_id: Some(7),
+            from: Some("2025-11-01T00:00:00Z".into()),
+            to: Some("2026-03-01T00:00:00Z".into()),
             ..query()
         },
     )
     .await;
+    assert_eq!(page.effective_range.from, at("00:02:00"));
     assert_eq!(
         page.intervals[0].inference_to.as_deref(),
         Some("2026-01-01T00:05:00.001Z")
@@ -550,6 +556,7 @@ async fn keyset_merges_standalone_departures_and_visits_and_preserves_axis() {
                 ..query()
             },
             at("02:00:00"),
+            RangePolicy::Evidence,
         )
         .await
         .unwrap();
@@ -563,6 +570,162 @@ async fn keyset_merges_standalone_departures_and_visits_and_preserves_axis() {
     assert_eq!(first.effective_range.to, next.effective_range.to);
     assert_eq!(first.as_of, next.as_of);
     assert_ne!(first.generated_at, next.generated_at);
+}
+
+#[tokio::test]
+async fn all_history_uses_the_earliest_receipt_across_sources_in_the_requested_scope() {
+    let (_dir, store, session) = fixture().await;
+    store
+        .append(session, vec![event("bob", "part", "00:10:00")])
+        .await
+        .unwrap();
+    store
+        .call_write(Operation::CommunityAppend, |conn| {
+            conn.execute_batch(
+                "INSERT INTO community_runs(id,started_at_utc,build_identity)
+                 VALUES(1,'2025-01-01T00:00:00.000Z','fixture');
+                 INSERT INTO community_samples(run_id,job_id,channel,started_at_utc,received_at_utc,outcome)
+                 VALUES(1,1,'example','2025-10-01T00:00:00.000Z','2025-10-01T00:00:00.000Z','failed'),
+                       (1,2,'example','2025-11-01T00:00:00.000Z','2025-11-01T00:00:00.000Z','success'),
+                       (1,3,'other','2025-09-01T00:00:00.000Z','2025-09-01T00:00:00.000Z','success'),
+                       (1,4,'future','2026-01-01T01:00:00.000Z','2026-01-01T01:00:00.000Z','success');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let all = TimelineQuery {
+        account: Some("alice".into()),
+        range: Some(TimelineRangeSelection::All),
+        ..TimelineQuery::default()
+    };
+    for (channel, expected_from) in [
+        (None, "2025-09-01T00:00:00.000Z"),
+        (Some("ExAmPlE"), "2025-11-01T00:00:00.000Z"),
+        (Some("other"), "2025-09-01T00:00:00.000Z"),
+    ] {
+        let response = timeline(
+            &store,
+            TimelineQuery {
+                channel: channel.map(String::from),
+                ..all.clone()
+            },
+        )
+        .await;
+        assert_eq!(response.effective_range.from, expected_from);
+        assert_eq!(response.effective_range.to, at("01:00:00"));
+        assert!(!response.empty);
+        assert!(response.intervals.is_empty());
+    }
+    let response = timeline(
+        &store,
+        TimelineQuery {
+            channel: Some("future".into()),
+            to: Some("2026-01-02T00:00:00Z".into()),
+            ..all.clone()
+        },
+    )
+    .await;
+    assert!(response.empty);
+    assert_eq!(response.effective_range.from, at("01:00:00"));
+    assert_eq!(response.effective_range.to, at("01:00:00"));
+
+    let response = timeline(
+        &store,
+        TimelineQuery {
+            channel: Some("example".into()),
+            to: Some("2025-11-01T01:30:00+01:30".into()),
+            ..all
+        },
+    )
+    .await;
+    assert!(response.empty);
+    assert_eq!(response.effective_range.from, "2025-11-01T00:00:00.000Z");
+    assert_eq!(response.effective_range.to, response.effective_range.from);
+}
+
+#[tokio::test]
+async fn all_history_pages_use_explicit_pinned_utc_bounds_longer_than_31_days() {
+    let (_dir, store, session) = fixture().await;
+    let older = store
+        .begin_session_at(vec!["example".into()], "2025-10-01T00:00:00Z".into())
+        .await
+        .unwrap();
+    store
+        .append(
+            older,
+            vec![NewObservation {
+                received_at: "2025-10-31T23:15:00-01:00".into(),
+                ..event("alice", "part", "00:00:00")
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .append(session, vec![event("alice", "join", "00:01:00")])
+        .await
+        .unwrap();
+    let scope = TimelineQuery {
+        account: Some("alice".into()),
+        channel: Some("example".into()),
+        limit: Some(1),
+        ..TimelineQuery::default()
+    };
+    let first = timeline(
+        &store,
+        TimelineQuery {
+            range: Some(TimelineRangeSelection::All),
+            to: Some("2026-01-01T02:30:00+01:30".into()),
+            ..scope.clone()
+        },
+    )
+    .await;
+    assert_eq!(first.effective_range.from, "2025-11-01T00:15:00.000Z");
+    assert_eq!(first.effective_range.to, at("01:00:00"));
+    assert_eq!(first.intervals[0].id, 2);
+    assert!(first.has_more);
+    assert_eq!(first.next_before, Some(2));
+
+    store
+        .append(
+            older,
+            vec![NewObservation {
+                received_at: "2025-10-02T00:00:00Z".into(),
+                ..event("bob", "part", "00:00:00")
+            }],
+        )
+        .await
+        .unwrap();
+    let fresh = timeline(
+        &store,
+        TimelineQuery {
+            range: Some(TimelineRangeSelection::All),
+            ..scope.clone()
+        },
+    )
+    .await;
+    assert_eq!(fresh.effective_range.from, "2025-10-02T00:00:00.000Z");
+    let next = store
+        .timeline_at(
+            TimelineQuery {
+                from: Some(first.effective_range.from.clone()),
+                to: Some(first.effective_range.to.clone()),
+                before: first.next_before,
+                ..scope
+            },
+            at("02:00:00"),
+            RangePolicy::Evidence,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.effective_range.from, first.effective_range.from);
+    assert_eq!(next.effective_range.to, first.effective_range.to);
+    assert_eq!(next.as_of, first.as_of);
+    assert_ne!(next.generated_at, first.generated_at);
+    assert_eq!(next.intervals[0].id, 1);
+    assert_eq!(next.intervals[0].markers[0].at, first.effective_range.from);
+    assert!(!next.has_more);
+    assert_eq!(next.next_before, None);
 }
 
 #[tokio::test]
@@ -620,7 +783,7 @@ async fn validation_bounds_defaults_and_removed_channel_history_are_retained() {
             ..query()
         },
         TimelineQuery {
-            from: Some("2025-11-01T00:00:00Z".into()),
+            from: Some(at("02:00:00")),
             ..query()
         },
         TimelineQuery {
@@ -645,7 +808,9 @@ async fn validation_bounds_defaults_and_removed_channel_history_are_retained() {
         },
     ] {
         assert!(matches!(
-            store.timeline_at(invalid, at("01:00:00")).await,
+            store
+                .timeline_at(invalid, at("01:00:00"), RangePolicy::Evidence)
+                .await,
             Err(StoreError::Invalid)
         ));
     }
@@ -658,7 +823,8 @@ async fn validation_bounds_defaults_and_removed_channel_history_are_retained() {
                     channel: Some("other".into()),
                     ..query()
                 },
-                at("01:00:00")
+                at("01:00:00"),
+                RangePolicy::Evidence,
             )
             .await,
         Err(StoreError::Invalid)
@@ -670,7 +836,8 @@ async fn validation_bounds_defaults_and_removed_channel_history_are_retained() {
                     broadcast_id: Some(999),
                     ..query()
                 },
-                at("01:00:00")
+                at("01:00:00"),
+                RangePolicy::Evidence,
             )
             .await,
         Err(StoreError::NotFound)
@@ -678,7 +845,7 @@ async fn validation_bounds_defaults_and_removed_channel_history_are_retained() {
 }
 
 #[tokio::test]
-async fn http_rejects_missing_malformed_and_unbounded_queries_with_json_errors() {
+async fn http_validates_all_history_mode_and_returns_json_errors() {
     use axum::{body::Body, http::StatusCode, Router};
     use std::sync::Arc;
     use tokio::sync::{watch, Mutex};
@@ -701,6 +868,10 @@ async fn http_rejects_missing_malformed_and_unbounded_queries_with_json_errors()
         "/api/timeline?account=alice&limit=101",
         "/api/timeline?account=alice&offset=1",
         "/api/timeline?account=alice&broadcast_id=0",
+        "/api/timeline?account=alice&range=invalid",
+        "/api/timeline?account=alice&range=all&from=2025-01-01T00:00:00Z",
+        "/api/timeline?account=alice&range=all&before=1",
+        "/api/timeline?account=alice&range=all&broadcast_id=7",
     ] {
         let response = router
             .clone()
@@ -720,4 +891,27 @@ async fn http_rejects_missing_malformed_and_unbounded_queries_with_json_errors()
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(body["error"]["code"].is_string());
     }
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/timeline?account=alice&range=all&to=2025-11-01T01:00:00%2B01:00")
+                .header("host", "127.0.0.1:8794")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["effective_range"]["from"], "2025-11-01T00:00:00.000Z");
+    assert_eq!(
+        body["effective_range"]["to"],
+        body["effective_range"]["from"]
+    );
+    assert_eq!(body["empty"], true);
+    assert_eq!(body["has_more"], false);
+    assert!(body["next_before"].is_null());
 }

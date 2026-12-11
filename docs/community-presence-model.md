@@ -121,8 +121,10 @@ any scenario's support or segment boundary is unknown.
 ## Scope, completeness and resource limits
 
 The API requires an exact account and a channel or selected broadcast. It uses
-the existing timeline's inclusive From/exclusive Until bounds, seven-day
-default, 31-day request limit, future clamp and confirmed broadcast clipping.
+the timeline's inclusive From/exclusive Until bounds, seven-day default,
+future clamp and confirmed broadcast clipping. The model accepts requests up
+to 31 days. To compute estimates within a wider raw timeline, load a shorter
+visible range first.
 Six hours of preceding channel samples supply context, including before a
 broadcast's start. Selecting a broadcast does not itself create a membership
 arrival or departure. Identical resolved ranges, context and settings use the

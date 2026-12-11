@@ -32,14 +32,13 @@ impl Store {
         let _cancellation = CancellationGuard(cancelled.clone());
         // This existing channel-only path resolves the exact shared viewport without IRC scans.
         let axis = self
-            .timeline(TimelineQuery {
-                account: None,
+            .community_model_axis(TimelineQuery {
                 channel: query.channel,
                 broadcast_id: query.broadcast_id,
                 from: query.from,
                 to: query.to,
                 limit: Some(1),
-                before: None,
+                ..TimelineQuery::default()
             })
             .await?;
         let response = PresenceModelResponse::new(account, axis, parameters)?;

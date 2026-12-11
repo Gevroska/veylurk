@@ -1535,6 +1535,179 @@ test("timeline pages retain zoom and fixed query bounds while a new search reset
   assert.equal(request.target.searchParams.has("from"), false); assert.equal(request.target.searchParams.has("to"), false);
 });
 
+test("history timeline range presets reload and reset only the chart", async () => {
+  const localUntil = "2026-10-23T14:00:00";
+  const until = new Date(localUntil).toISOString();
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    return timeline([], { effective_range: {
+      from: target.searchParams.get("from") || new Date(Date.parse(until) - 7 * 86_400_000).toISOString(),
+      to: target.searchParams.get("to") || until,
+    } });
+  });
+  const control = app.get("timeline-range");
+  const calls = () => app.calls.filter((item) => item.target.pathname === "/api/timeline");
+  assert.equal(app.get("timeline-range-form").hidden, true);
+
+  app.get("search-to").value = localUntil;
+  app.get("search-source").value = "irc";
+  await searchTimeline(app);
+  assert.equal(app.get("timeline-range-form").hidden, false);
+  assert.equal(app.get("timeline-range-controls").disabled, false);
+  assert.equal(calls()[0].target.searchParams.has("from"), false);
+
+  await timelineButton(app, "Zoom in").dispatch("click");
+  assert.equal(timelineButton(app, "Reset zoom").disabled, false);
+  const originalHistory = app.get("search-results").textContent;
+  const eventRequests = app.calls.filter((item) => item.target.pathname === "/api/search").length;
+  for (const days of [90, 30, 14, 7]) {
+    control.value = String(days);
+    await control.dispatch("change");
+    const query = calls().at(-1).target.searchParams;
+    assert.equal(query.get("account"), "sample_account");
+    assert.equal(query.get("to"), until);
+    assert.equal(Date.parse(query.get("to")) - Date.parse(query.get("from")), days * 86_400_000);
+    assert.equal(query.has("before"), false);
+    assert.equal(timelineButton(app, "Reset zoom").disabled, true);
+  }
+  assert.equal(app.get("search-to").value, localUntil);
+  assert.equal(app.get("search-results").textContent, originalHistory);
+  assert.equal(app.calls.filter((item) => item.target.pathname === "/api/search").length, eventRequests);
+
+  control.value = "";
+  await control.dispatch("change");
+  assert.equal(calls().at(-1).target.searchParams.has("from"), false);
+  const before = calls().length;
+  await app.get("search-account").dispatch("input");
+  assert.equal(app.get("timeline-range-controls").disabled, true);
+  control.value = "90";
+  await control.dispatch("change");
+  assert.equal(calls().length, before);
+});
+
+test("custom timeline dates accept arbitrary history ranges and validate their order", async () => {
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    return timeline([], { effective_range: {
+      from: target.searchParams.get("from") || timelineFrom,
+      to: target.searchParams.get("to") || timelineTo,
+    } });
+  });
+  await searchTimeline(app);
+  app.get("timeline-range").value = "custom";
+  await app.get("timeline-range").dispatch("change");
+  assert.equal(app.get("timeline-custom-dates").hidden, false);
+  const from = app.get("timeline-custom-from");
+  const to = app.get("timeline-custom-to");
+  const form = app.get("timeline-range-form");
+  const calls = () => app.calls.filter((item) => item.target.pathname === "/api/timeline");
+
+  from.value = "2027-01-01T00:00:00.001";
+  to.value = "2026-04-04T00:00:00.003";
+  const before = calls().length;
+  await form.dispatch("submit");
+  assert.match(app.get("timeline-range-message").textContent, /end time must be later/);
+  assert.equal(calls().length, before);
+
+  from.value = "2024-01-01T00:00:00.001";
+  await form.dispatch("submit");
+  const params = calls().at(-1).target.searchParams;
+  assert.equal(params.get("from"), from.value + "Z");
+  assert.equal(params.get("to"), to.value + "Z");
+  assert.match(timelineElement(app, "timeline-period").textContent, /2024.*2026/);
+  assert.equal(app.get("timeline-range-message").textContent, "");
+  assert.equal(app.get("search-from").value, "");
+  assert.equal(app.get("search-to").value, "");
+});
+
+test("pending preset results refresh untouched custom dates without clobbering user edits", async () => {
+  for (const editDates of [false, true]) {
+    const pending = deferred();
+    const effective = { from: "2026-10-25T00:30:00.001Z", to: "2026-10-25T01:30:00.001Z" };
+    const app = createApp((target) => {
+      if (target.pathname !== "/api/timeline") return;
+      if (target.searchParams.get("range") === "all") return pending.promise;
+      return timeline([], { effective_range: {
+        from: target.searchParams.get("from") || timelineFrom,
+        to: target.searchParams.get("to") || timelineTo,
+      } });
+    });
+    await searchTimeline(app);
+    const control = app.get("timeline-range");
+    control.value = "all";
+    const loading = control.dispatch("change");
+    control.value = "custom";
+    await control.dispatch("change");
+    const from = app.get("timeline-custom-from");
+    const to = app.get("timeline-custom-to");
+    // Real datetime-local inputs omit zero seconds and fractional digits.
+    from.value = editDates ? "2024-01-01T10:00" : timelineFrom.slice(0, 16);
+    to.value = timelineTo.slice(0, 16);
+    pending.resolve(timeline([], { effective_range: effective }));
+    await loading;
+    if (editDates) {
+      assert.equal(from.value, "2024-01-01T10:00");
+      assert.equal(to.value, timelineTo.slice(0, 16));
+    } else {
+      assert.equal(from.value, effective.from.slice(0, -1));
+      assert.equal(to.value, effective.to.slice(0, -1));
+      await app.get("timeline-range-form").dispatch("submit");
+      const query = app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1).target.searchParams;
+      assert.equal(query.get("from"), effective.from);
+      assert.equal(query.get("to"), effective.to);
+    }
+  }
+});
+
+test("all-history pages pin the returned dates and reloading a zoom can reveal older evidence", async () => {
+  const oldest = "2024-01-02T10:00:00.000Z";
+  const oldVisit = timelineVisit({ channel: "older_channel", first_observed_at: oldest, last_observed_at: oldest,
+    inference_from: null, inference_to: null, markers: [{ observation_id: 1, at: oldest, kind: "first_positive", basis: "join" }] });
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    const params = target.searchParams;
+    if (params.get("range") === "all" || params.has("before")) {
+      return timeline([timelineVisit()], { effective_range: { from: oldest, to: timelineTo }, has_more: !params.has("before"), next_before: params.has("before") ? null : 10 });
+    }
+    if (params.get("from") === oldest) return timeline([oldVisit], { effective_range: { from: oldest, to: params.get("to") } });
+    return timeline([timelineVisit()]);
+  });
+  await searchTimeline(app);
+  const control = app.get("timeline-range");
+  const lastTimeline = () => app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1).target.searchParams;
+  const priorModelRequests = app.calls.filter((item) => item.target.pathname === "/api/community/presence").length;
+  control.value = "all";
+  await control.dispatch("change");
+  assert.equal(lastTimeline().get("range"), "all");
+  assert.equal(lastTimeline().has("from"), false);
+  assert.match(app.get("timeline-results").textContent, /queries of 31 days or less/);
+  assert.match(timelineChart(app).textContent, /2024/);
+  assert.equal(app.calls.filter((item) => item.target.pathname === "/api/community/presence").length, priorModelRequests);
+  assert.doesNotMatch(timelineChart(app).textContent, /older_channel/);
+
+  await app.get("timeline-next").dispatch("click");
+  await settle();
+  assert.equal(lastTimeline().get("before"), "10");
+  assert.equal(lastTimeline().get("from"), oldest);
+  assert.equal(lastTimeline().get("to"), timelineTo);
+  assert.equal(lastTimeline().has("range"), false);
+
+  const chart = timelineChart(app);
+  await chart.dispatch("pointerdown", mouseAt(180));
+  await chart.dispatch("pointerup", mouseAt(350));
+  await timelineButton(app, "Load visible range").dispatch("click");
+  await settle();
+  assert.equal(control.value, "custom");
+  assert.equal(lastTimeline().get("from"), oldest);
+  assert.ok(Date.parse(lastTimeline().get("to")) < Date.parse(timelineTo));
+  assert.equal(lastTimeline().has("before"), false);
+  assert.equal(lastTimeline().has("range"), false);
+  assert.match(timelineChart(app).textContent, /older_channel/);
+  const loadedBounds = [lastTimeline().get("from"), lastTimeline().get("to")];
+  await app.get("timeline-range-form").dispatch("submit");
+  assert.deepEqual([lastTimeline().get("from"), lastTimeline().get("to")], loadedBounds);
+});
+
 test("broadcast search keeps account first and omits an empty optional channel when listing account associations", async () => {
   const accountLabel = html.indexOf('<label for="broadcasts-account">Viewer / account login</label>');
   const channelLabel = html.indexOf('<label for="broadcasts-channel">Channel login (optional)</label>');
@@ -1740,7 +1913,7 @@ test("timeline request generations reject late replies and edited filters keep r
   assert.equal(app.calls.length, countBefore);
 });
 
-test("timeline failure retains the previous evidence page, rejects changed axes, and bounds overly wide requests", async () => {
+test("timeline failure retains the previous evidence page and rejects changed axes on pagination", async () => {
   let changeAxis = false;
   const app = createApp((target) => target.pathname === "/api/timeline" ? target.searchParams.has("before") ? changeAxis ? timeline([], { effective_range: { from: "2026-10-22T10:00:00Z", to: timelineTo } }) : { httpStatus: 500, error: { message: "Timeline storage unavailable" } } : timeline([timelineVisit()], { has_more: true, next_before: 10 }) : undefined);
   await settle(); app.get("search-account").value = "sample_account";
@@ -1752,11 +1925,7 @@ test("timeline failure retains the previous evidence page, rejects changed axes,
   changeAxis = true;
   await app.get("timeline-next").dispatch("click"); await settle();
   assert.match(app.get("timeline-message").textContent, /period changed unexpectedly.*previous page/);
-  const requests = app.calls.filter((item) => item.target.pathname === "/api/timeline").length;
-  app.get("search-from").value = "2026-08-01T00:00:00"; app.get("search-to").value = "2026-10-23T00:00:00";
-  await app.get("search-form").dispatch("submit"); await settle();
-  assert.match(app.get("timeline-message").textContent, /maximum of 31 days/);
-  assert.equal(app.calls.filter((item) => item.target.pathname === "/api/timeline").length, requests);
+
 });
 
 test("editing timeline filters in flight preserves a stale warning after the pending response", async () => {
@@ -1787,11 +1956,11 @@ test("a channel-only search clears an in-flight account timeline without a late 
   assert.equal(app.get("timeline-results").attributes["aria-busy"], "false");
 });
 
-test("disjoint broadcast timeline period reports unknown without manufacturing an axis or receipt markers", async () => {
+test("empty account timeline reports unknown without manufacturing an axis or receipt markers", async () => {
   const app = createApp((target) => target.pathname === "/api/timeline" ? timeline([], { empty: true, effective_range: { from: timelineFrom, to: timelineFrom } }) : undefined);
   await settle(); app.get("search-account").value = "sample_account";
   await app.get("search-form").dispatch("submit"); await settle();
-  assert.match(app.get("timeline-results").textContent, /No overlapping timeline period/);
+  assert.match(app.get("timeline-results").textContent, /No retained collection receipts/);
   assert.equal(descendants(app.get("timeline-results")).some((item) => item.tagName === "SVG"), false);
 });
 

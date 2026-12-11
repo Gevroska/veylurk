@@ -284,6 +284,10 @@ td.actions { min-width: 260px; }
 .timeline-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; scrollbar-color: var(--input-border) var(--panel); }
 .timeline-scroll svg { display: block; width: 100%; min-width: 900px; height: auto; }
 .timeline-zoom-controls { display: flex; flex-wrap: wrap; gap: .5rem; margin: .8rem 0; }
+.timeline-range-controls, .timeline-custom-dates { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem; }
+.timeline-range-controls { padding: 0; border: 0; min-width: 0; margin: .8rem 0; }
+.timeline-range-controls .field { max-width: 100%; }
+#timeline-range-message:empty { display: none; }
 .timeline-viewport { font-size: .84rem; }
 .timeline-selection { fill: var(--link); fill-opacity: .18; stroke: var(--link); stroke-width: 1.5; pointer-events: none; }
 .timeline-hover { height: 8rem; min-width: 0; max-width: 100%; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; overscroll-behavior: contain; padding: .6rem .8rem; border: 1px solid var(--border); border-radius: 5px; font-size: .84rem; overflow-wrap: anywhere; }

@@ -5,7 +5,10 @@
   const clock = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "medium" });
   const timelineClock = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "long" });
   const timelineDay = new Intl.DateTimeFormat("en", { month: "short", day: "numeric" });
+  const timelineYearDay = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" });
   const timelineTime = new Intl.DateTimeFormat("en", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const millisecondsPerDay = 86_400_000;
+  const modelRangeLimit = 31 * millisecondsPerDay;
   const numbers = new Intl.NumberFormat();
   const pendingChannels = new Set();
   const loginSuggestions = [];
@@ -97,20 +100,23 @@
     return result;
   }
 
-  function localTime(id, required = false) {
+  function dateInput(id, { required = false, utc = false } = {}) {
     const raw = $(id).value.trim();
     if (!raw && !required) return "";
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(raw)) throw new Error("Enter a valid local date and time.");
-    const date = new Date(raw);
-    if (!Number.isFinite(date.getTime())) throw new Error("Enter a valid local date and time.");
-    const [year, month, day, hour, minute, second = 0] = raw.split(/[-T:]/).map(Number);
-    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day || date.getHours() !== hour || date.getMinutes() !== minute || date.getSeconds() !== second) throw new Error("This local date and time does not exist. Check the date or daylight-saving transition.");
+    const invalid = utc ? "Enter a valid UTC date and time." : "Enter a valid local date and time.";
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/.test(raw)) throw new Error(invalid);
+    const date = new Date(utc ? raw + "Z" : raw);
+    if (!Number.isFinite(date.getTime())) throw new Error(invalid);
+    const [wholeSeconds, fraction = ""] = raw.split(".");
+    const expected = (wholeSeconds.length === 16 ? wholeSeconds + ":00" : wholeSeconds) + "." + fraction.padEnd(3, "0") + "Z";
+    const clockTime = utc ? date : new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+    if (clockTime.toISOString() !== expected) throw new Error(utc ? invalid : "This local date and time does not exist. Check the date or daylight-saving transition.");
     return date.toISOString();
   }
 
   function timeRange(prefix) {
-    const from = localTime(prefix + "-from");
-    const to = localTime(prefix + "-to");
+    const from = dateInput(prefix + "-from");
+    const to = dateInput(prefix + "-to");
     if (from && to && Date.parse(to) <= Date.parse(from)) throw new Error("The end time must be later than the start time.");
     return { from, to };
   }
@@ -1097,13 +1103,13 @@
   }
 
   async function fetchTimeline(query, before) {
-    if (query.from && query.to && Date.parse(query.to) - Date.parse(query.from) > 31 * 86400000) throw new Error("The account timeline supports a maximum of 31 days. Narrow the From / Until range and search again.");
-    const data = await api(url("/api/timeline", { account: query.account, channel: query.channel, broadcast_id: query.broadcast_id, from: query.from, to: query.to, limit: 25, before }));
+    const data = await api(url("/api/timeline", { account: query.account, channel: query.channel, broadcast_id: query.broadcast_id, from: query.from, to: query.to, range: query.range, limit: 25, before }));
     const range = data.effective_range;
     if (!range || !Number.isFinite(Date.parse(range.from)) || !Number.isFinite(Date.parse(range.to)) || Date.parse(range.to) < Date.parse(range.from)) throw new Error("The local app returned an invalid timeline period.");
     if (query.timelineRangeFixed && (Date.parse(query.from) !== Date.parse(range.from) || Date.parse(query.to) !== Date.parse(range.to))) throw new Error("The timeline period changed unexpectedly. Search again to refresh its axis.");
     // Keep the same axis on every page, including when the first query used default bounds.
     query.from = range.from; query.to = range.to;
+    delete query.range;
     query.timelineRangeFixed = true;
     query.timelineBefore = before;
     data.community_receipts = [];
@@ -1201,7 +1207,10 @@
     result.append(node("p", "The query period is not a frozen snapshot: stored evidence can change between page requests.", "table-note"));
     if (query.source !== "community" && (data.has_more || query.timelineBefore != null)) result.append(node("p", "Partial evidence page: additional evidence is on other pages and is not drawn here. The query period stays fixed. Zoom uses only this loaded page. Unmarked areas remain unknown; they are not evidence of absence.", "timeline-warning"));
     if (end <= start) {
-      result.append(empty("No overlapping timeline period is available for these bounds and broadcast metadata. Account presence remains unknown."));
+      const reason = data.broadcast
+        ? "No overlapping timeline period is available for these bounds and broadcast metadata."
+        : "No retained collection receipts are available within these bounds.";
+      result.append(empty(reason + " Account presence remains unknown."));
       return result;
     }
     const legend = node("ul", null, "timeline-legend");
@@ -1222,7 +1231,8 @@
     const explicitModelChannel = query.broadcast_id ? data.broadcast && data.broadcast.channel || query.channel : query.channel;
     if (explicitModelChannel && !channelNames.includes(explicitModelChannel)) { channelNames.push(explicitModelChannel); channelNames.sort((a, b) => a.localeCompare(b)); }
     if (!channelNames.length) channelNames.push(data.channel || query.channel || "No recorded channel");
-    const modelEligible = Boolean(query.account) && query.source !== "irc";
+    const modelRangeSupported = loadedEnd - loadedStart <= modelRangeLimit;
+    const modelEligible = Boolean(query.account) && query.source !== "irc" && modelRangeSupported;
     if (query.modelEnabled === undefined) query.modelEnabled = modelEligible;
     query.modelParameters = modelParameters(query.modelParameters);
     const modelVisible = () => modelEligible && query.modelEnabled;
@@ -1321,7 +1331,12 @@
       const toggleLabel = node("label", null, "model-toggle");
       const toggle = node("input"); toggle.type = "checkbox"; toggle.id = prefix + "-model-enabled"; toggle.checked = modelVisible(); toggle.disabled = !modelEligible;
       toggleLabel.append(toggle, node("span", "Show Community model estimates")); section.append(toggleLabel);
-      if (!modelEligible) section.append(node("p", "Enter an exact account login to request Community model estimates. Channel-only receipts cannot support account inference.", "help"));
+      if (!modelEligible) {
+        const reason = !query.account
+          ? "Enter an exact account login to request Community model estimates."
+          : "Community model estimates are available for queries of 31 days or less. Load a shorter range to calculate them.";
+        section.append(node("p", reason, "help"));
+      }
       else {
         section.append(node("h4", "Model estimates — uncalibrated"), node("p", "Model-based, not empirically calibrated. The 99% threshold is pointwise at each evaluated midpoint and must hold across all tested sensitivity scenarios. It is not certainty for a whole display cell, interval, path or broadcast. Modeled absence is conditional, never observed absence.", "model-disclaimer"));
         const assumptions = node("details"); assumptions.open = query.modelAssumptionsOpen === true;
@@ -1364,9 +1379,14 @@
     const zoomOut = button("Zoom out", () => resizeViewport((end - start) * 2));
     const reset = button("Reset zoom", () => setViewport(loadedStart, loadedEnd));
     controls.append(zoomIn, zoomOut, reset);
+    const loadVisible = prefix === "timeline" ? button("Load visible range", () => loadVisibleHistoryRange(start, end)) : null;
+    if (loadVisible) controls.append(loadVisible);
     const viewport = node("p", null, "timeline-period timeline-viewport");
     viewport.id = prefix + "-viewport"; viewport.setAttribute("role", "status"); viewport.setAttribute("aria-live", "polite");
-    result.append(controls, viewport, node("p", "Drag horizontally between two positions inside the plot with a mouse to zoom. Zoom controls also work with a keyboard. Zoom uses only the current evidence page and keeps the viewport when paging. A new search resets zoom. Scroll horizontally to reach the rest of the chart on a narrow screen.", "table-note"));
+    const zoomHelp = loadVisible
+      ? "Drag across the plot or use the zoom buttons. Select Load visible range to search for evidence within the zoomed dates."
+      : "Drag across the plot or use the zoom buttons to inspect the loaded evidence.";
+    result.append(controls, viewport, node("p", zoomHelp, "table-note"));
     const receiptStatus = node("p", null, "table-note community-timeline-status");
     const moreReceipts = button("Load more Community ticks", loadMoreCommunity);
     let receiptLoading = false, receiptGeneration = 0;
@@ -1475,6 +1495,7 @@
       viewport.textContent = `Visible viewport (local): ${timelineText(new Date(start).toISOString())} inclusive — ${timelineText(new Date(end).toISOString())} exclusive. ${modelVisible() ? "Raw evidence page plus separately computed model evaluations." : "Current loaded evidence page only."}`;
       zoomIn.disabled = end - start <= minimumSpan;
       zoomOut.disabled = reset.disabled = start === loadedStart && end === loadedEnd;
+      if (loadVisible) loadVisible.disabled = reset.disabled;
       const priorScroll = display.children[0];
       if (priorScroll) previousScroll = priorScroll.scrollLeft;
       if (intervalDetails) detailsOpen = intervalDetails.open;
@@ -1491,11 +1512,12 @@
         hatch.append(svgElement("rect", { width: 8, height: 8, class: "model-pattern-background " + classification }), svgElement("path", { d: path, class: "model-pattern " + classification })); defs.append(hatch);
       }
       const x = (at) => 180 + 790 * (at - start) / (end - start);
+      const axisDate = new Date(start).getFullYear() === new Date(end).getFullYear() ? timelineDay : timelineYearDay;
       for (let tick = 0; tick <= 4; tick += 1) {
         const at = start + (end - start) * tick / 4;
         const position = x(at);
         const anchor = tick === 0 ? "start" : tick === 4 ? "end" : "middle";
-        graphic.append(svgElement("line", { x1: position, y1: 47, x2: position, y2: height - 20, class: "chart-axis" }), svgElement("text", { x: position, y: 18, "text-anchor": anchor, class: "timeline-axis-label" }, timelineDay.format(new Date(at))), svgElement("text", { x: position, y: 35, "text-anchor": anchor, class: "timeline-axis-label" }, timelineTime.format(new Date(at))));
+        graphic.append(svgElement("line", { x1: position, y1: 47, x2: position, y2: height - 20, class: "chart-axis" }), svgElement("text", { x: position, y: 18, "text-anchor": anchor, class: "timeline-axis-label" }, axisDate.format(new Date(at))), svgElement("text", { x: position, y: 35, "text-anchor": anchor, class: "timeline-axis-label" }, timelineTime.format(new Date(at))));
       }
       for (const [index, channel] of channelNames.entries()) {
         const y = 62 + index * rowSpacing();
@@ -1707,8 +1729,74 @@
     return result;
   }
 
-  const timelineView = pagedView("timeline", fetchTimeline, (data, query) => timelinePage(data, query, "timeline"));
+  let historyTimelineDates = null;
+  const timelineView = pagedView("timeline", fetchTimeline, (data, query) => {
+    const page = timelinePage(data, query, "timeline");
+    const previousDates = historyTimelineDates || searchQuery;
+    if (timelineRange.value === "custom" && previousDates
+        && timelineDateMatches("timeline-custom-from", previousDates.from)
+        && timelineDateMatches("timeline-custom-to", previousDates.to)) {
+      showTimelineCustomDates(data.effective_range);
+    }
+    historyTimelineDates = data.effective_range;
+    return page;
+  });
   const broadcastTimelineView = pagedView("broadcast-timeline", fetchTimeline, (data, query) => timelinePage(data, query, "broadcast-timeline"));
+  const timelineRange = $("timeline-range");
+  const timelineRangeControls = $("timeline-range-controls");
+
+  function timelineDateValue(utc) {
+    return utc ? new Date(utc).toISOString().slice(0, -1) : "";
+  }
+
+  function timelineDateMatches(id, utc) {
+    const value = $(id).value;
+    return utc ? Date.parse(value + "Z") === Date.parse(utc) : !value;
+  }
+
+  function showTimelineCustomDates({ from, to }) {
+    $("timeline-custom-from").value = timelineDateValue(from);
+    $("timeline-custom-to").value = timelineDateValue(to);
+    $("timeline-custom-dates").hidden = false;
+  }
+
+  function loadVisibleHistoryRange(start, end) {
+    if (timelineRangeControls.disabled || $("timeline-results").classList.contains("stale")) return;
+    const dates = { from: new Date(start).toISOString(), to: new Date(end).toISOString() };
+    timelineRange.value = "custom";
+    showTimelineCustomDates(dates);
+    $("timeline-custom-from").focus({ preventScroll: true });
+    message("timeline-range-message", "");
+    return timelineView.reset({ ...searchQuery, ...dates });
+  }
+
+  timelineRange.addEventListener("change", () => {
+    if (timelineRangeControls.disabled) return;
+    const selected = timelineRange.value;
+    message("timeline-range-message", "");
+    if (selected === "custom") {
+      showTimelineCustomDates(historyTimelineDates || searchQuery);
+      return;
+    }
+    $("timeline-custom-dates").hidden = true;
+    if (selected === "all") return timelineView.reset({ ...searchQuery, range: "all", from: "" });
+    if (!selected) return timelineView.reset(searchQuery);
+    const to = searchQuery.to || new Date().toISOString();
+    const from = new Date(Date.parse(to) - Number(selected) * millisecondsPerDay).toISOString();
+    return timelineView.reset({ ...searchQuery, from, to });
+  });
+
+  $("timeline-range-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (timelineRangeControls.disabled || timelineRange.value !== "custom") return;
+    try {
+      const from = dateInput("timeline-custom-from", { required: true, utc: true });
+      const to = dateInput("timeline-custom-to", { required: true, utc: true });
+      if (Date.parse(to) <= Date.parse(from)) throw new Error("The end time must be later than the start time.");
+      message("timeline-range-message", "");
+      return timelineView.reset({ ...searchQuery, from, to });
+    } catch (error) { message("timeline-range-message", failure(error), "error"); }
+  });
 
   function timelinePrompt(view, prefix, text) {
     view.clear();
@@ -1820,7 +1908,14 @@
       if (source !== "community") { eventsView.reset(ircQuery); relationshipsView.reset(ircQuery); visitsView.reset(ircQuery); }
       else { eventsView.clear(); relationshipsView.clear(); visitsView.clear(); }
       if (source !== "irc") communityView.reset(searchQuery); else communityView.clear();
-      if (account || channel && source !== "irc") timelineView.reset(searchQuery);
+      const showTimeline = Boolean(account || channel && source !== "irc");
+      $("timeline-range-form").hidden = !showTimeline;
+      timelineRangeControls.disabled = !showTimeline;
+      timelineRange.value = "";
+      $("timeline-custom-dates").hidden = true;
+      historyTimelineDates = null;
+      message("timeline-range-message", "");
+      if (showTimeline) timelineView.reset(searchQuery);
       else timelinePrompt(timelineView, "timeline", "Enter an exact account login to show its timeline. A channel filter is optional.");
       presenceView.clear();
       $("channel-context").hidden = !channel || source === "community";
@@ -1954,7 +2049,7 @@
     event.preventDefault();
     try {
       if (!searchQuery || !searchQuery.channel) throw new Error("Search a channel before inspecting a time.");
-      presenceView.reset({ channel: searchQuery.channel, account: searchQuery.account, at: localTime("presence-at", true), limit: searchQuery.limit });
+      presenceView.reset({ channel: searchQuery.channel, account: searchQuery.account, at: dateInput("presence-at", { required: true }), limit: searchQuery.limit });
     } catch (error) { message("presence-message", failure(error), "error"); }
   });
   $("presence-at").addEventListener("input", () => presenceView.markStale());
@@ -1995,6 +2090,7 @@
   $("broadcasts-form").addEventListener("submit", startBroadcastSearch);
   $("refresh-status").addEventListener("click", () => refreshStatus(true));
   function markHistoryFiltersStale() {
+    timelineRangeControls.disabled = true;
     eventsView.markStale(); relationshipsView.markStale(); sessionsView.markStale(); visitsView.markStale(); metadataHistoryView.markStale(); presenceView.markStale(); timelineView.markStale(); communityView.markStale();
   }
   function markBroadcastFiltersStale() {

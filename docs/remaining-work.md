@@ -4,6 +4,20 @@ Updated: 2026-11-02 (Europe/Paris).
 
 The owner has authorized implementation of the remaining features. The earlier review-only restriction and Astra-only allocation are superseded. Current AGENTS.md governs coordination: Sol High/XHigh handles implementation, testing, integration and delivery; Astra XHigh receives bounded complex scoping or critical analysis when justified.
 
+## Flexible observation timeline
+
+Astra's implementation plan separates three operations:
+
+1. Let the raw timeline accept ordered custom dates and resolve an all-history
+   start through the existing IRC and Community timestamp indexes. Keep page
+   sizes, read budgets, normalized bounds, and broadcast clipping.
+2. Add chart-only presets, exact date fields, and a way to reload the zoomed
+   period. Pin the effective dates during paging. Keep the 31-day Community
+   model limit and make partial evidence visible.
+3. Validate wide and historical windows with synthetic data, including
+   pagination, old evidence after zoom, empty results, and the original
+   broadcast and model rules. Qualify changes separately from production.
+
 ## Product scope and collection decision
 
 The application collects received public Twitch IRC membership evidence autonomously, with optional official broadcast metadata. It records chat-connected accounts, including some accounts that never post. Chat membership is a different population from video viewers. A connected socket, a NAMES terminator or a viewer-count total does not establish complete membership.
