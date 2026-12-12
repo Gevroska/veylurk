@@ -165,6 +165,9 @@ async fn exact_account_search_skips_unrelated_rosters_and_old_visits() {
     let (_directory, store, metadata) = fixture().await;
     store
         .call_write(Operation::MetadataWrite, |conn| {
+            // SQLite counts VM instructions across all uses of a prepared statement.
+            // Prepare each request anew so the forced expiry measures just that request.
+            conn.set_prepared_statement_cache_capacity(0);
             conn.execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<71)
                  INSERT INTO metadata_broadcasts

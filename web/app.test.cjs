@@ -420,7 +420,7 @@ test("broadcast detail loads account summaries and separate visits within select
   await settle(); app.get("broadcasts-from").value = "2026-10-23T10:00:00";
   app.get("broadcasts-to").value = "2026-10-23T18:00:00";
   await app.get("broadcasts-form").dispatch("submit"); await settle();
-  const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events");
+  const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "Open broadcast");
   await open.dispatch("click"); await settle();
   await app.get("broadcast-show-broadcast-accounts").dispatch("click"); await settle();
   await app.get("broadcast-show-broadcast-visits").dispatch("click"); await settle();
@@ -1252,7 +1252,7 @@ test("Community-only broadcast lookup and timeline receipts use the selected sou
   await settle(); app.get("broadcasts-account").value = "community_account"; app.get("broadcasts-source").value = "community";
   await app.get("broadcasts-form").dispatch("submit"); await settle();
   assert.equal(app.calls.find((call) => call.target.pathname === "/api/broadcasts").target.searchParams.get("source"), "community");
-  const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events");
+  const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "Open broadcast");
   await open.dispatch("click"); await settle();
   await app.get("broadcast-show-broadcast-community").dispatch("click"); await settle();
   const requests = app.calls.filter((call) => call.target.pathname === "/api/community/receipts");
@@ -1438,7 +1438,7 @@ test("broadcast timeline hover requests the selected broadcast and keyboard focu
   });
   await settle(); app.navigate("broadcasts"); app.get("broadcasts-account").value = "sample_account";
   await app.get("broadcasts-form").dispatch("submit"); await settle();
-  await descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events").dispatch("click"); await settle();
+  await descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "Open broadcast").dispatch("click"); await settle();
   const inference = timelineElement(app, "timeline-inference", "broadcast-timeline");
   inference.focus(); await app.advance(180);
   const request = app.calls.find((item) => item.target.pathname.endsWith("/metadata/at"));
@@ -1560,7 +1560,7 @@ test("timeline reverse selection uses transformed screen coordinates and never f
   assert.equal(timelineElement(app, "timeline-inference").attributes.x, "180");
   assert.equal(timelineElement(app, "timeline-inference").attributes.width, "790");
   assert.equal(descendants(timelineChart(app)).filter((item) => item.tagName === "POLYGON").length, 0);
-  assert.match(app.get("timeline-results").textContent, /Unknown.*unloaded evidence/);
+  assert.match(app.get("timeline-results").textContent, /Unknown or not loaded/);
   assert.equal(app.calls.length, requests);
 });
 
@@ -1934,7 +1934,7 @@ test("IRC broadcast timeline requires an exact account and requests only the sel
   await settle();
   app.get("broadcasts-source").value = "irc";
   await app.get("broadcasts-form").dispatch("submit"); await settle();
-  let open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events");
+  let open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "Open broadcast");
   await open.dispatch("click"); await settle();
   assert.equal(app.calls.some((item) => item.target.pathname === "/api/timeline"), false);
   assert.match(app.get("broadcast-timeline-results").textContent, /exact account login/);
@@ -1942,7 +1942,7 @@ test("IRC broadcast timeline requires an exact account and requests only the sel
   app.get("broadcasts-from").value = "2026-10-23T10:00:00";
   app.get("broadcasts-to").value = "2026-10-23T14:00:00";
   await app.get("broadcasts-form").dispatch("submit"); await settle();
-  open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events");
+  open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "Open broadcast");
   await open.dispatch("click"); await settle();
   const call = app.calls.find((item) => item.target.pathname === "/api/timeline");
   assert.equal(call.target.searchParams.get("broadcast_id"), "9");
@@ -2509,7 +2509,7 @@ test("Community model selected-broadcast request uses the resolved half-open bou
   });
   await settle(); app.navigate("broadcasts"); app.get("broadcasts-account").value = "sample_account";
   await app.get("broadcasts-form").dispatch("submit"); await settle();
-  const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events"); await open.dispatch("click"); await settle();
+  const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "Open broadcast"); await open.dispatch("click"); await settle();
   assert.equal(modelCalls(app).length, 0);
   await openDisclosure(modelControl(app, "enabled", "broadcast-timeline")); await settle();
   assert.equal(modelCalls(app).length, 1); const target = modelCalls(app)[0].target;
@@ -2742,7 +2742,7 @@ test("edited history and broadcast filters cannot open details with stale logins
   app.get("broadcasts-account").value = "other";
   await app.get("broadcasts-account").dispatch("input");
   const count = app.calls.length;
-  const open = descendants(app.get("broadcasts-results")).find(item => item.textContent === "View summary / visits / events" && item.tagName === "BUTTON");
+  const open = descendants(app.get("broadcasts-results")).find(item => item.textContent === "Open broadcast" && item.tagName === "BUTTON");
   await open.dispatch("click"); await settle();
   assert.equal(app.calls.length, count);
   assert.equal(app.get("broadcast-evidence").hidden, true);

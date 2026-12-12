@@ -231,7 +231,9 @@ table { width: 100%; border-collapse: collapse; text-align: left; font-size: .88
 #metadata-history-results td:nth-child(3) { min-width: 250px; }
 #metadata-history-results td:nth-child(4) { min-width: 200px; }
 #broadcasts-results table { min-width: 970px; }
-#broadcasts-results td:first-child { min-width: 260px; }
+#broadcasts-results td:first-child { min-width: 225px; }
+#broadcasts-results td p { margin: .15rem 0; }
+#broadcasts-results button.secondary { white-space: nowrap; }
 caption { text-align: left; padding: .8rem 1rem; color: var(--muted); font-size: .84rem; border-bottom: 1px solid var(--border); }
 th { background: var(--table-heading); font-size: .78rem; letter-spacing: .025em; color: var(--muted); font-weight: 650; white-space: nowrap; }
 td, th { padding: .8rem 1rem; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
@@ -448,6 +450,10 @@ footer { max-width: 1400px; padding: 1rem 1.25rem; margin: 0 auto; border-top: 1
   .timeline-custom-dates input { max-width: 100%; }
   .timeline-viewport { font-size: .8rem; }
   .welcome { padding: 2.25rem .4rem; }
+  .community-controls { padding: .8rem; }
+  .community-cadence-table :is(td, th) { padding: .55rem .4rem; font-size: .75rem; }
+  .community-cadence-table :is(td, th):first-child { min-width: 6rem; width: 6rem; }
+  .community-cadence-table :is(td, th):is(:nth-child(2), :nth-child(3)) { min-width: 6rem; width: 6rem; white-space: normal; }
   .search-form > .field { grid-column: 1 / -1; }
   footer { flex-direction: column; }
   .add-form { display: block; }

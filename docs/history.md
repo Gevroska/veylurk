@@ -13,6 +13,8 @@ Use exact logins. As you type, Veylurk suggests up to eight stored logins that s
 
 **Timeline** opens first for a viewer. Use the channel field to check one particular channel, even if it isn't on the current chart page. Clear that field and search again to compare channels.
 
+With only a channel login, the default search opens **IRC accounts**. Switch to **Community samples** for sampled accounts or **Community timeline** to see when those samples arrived.
+
 For the underlying records, switch to **IRC channels** or **IRC accounts**, **Community samples**, **Visits** or **IRC events**. Each view loads the first time you open it for this search. The IRC list covers only IRC records. A login found only in a Community sample can still appear in the timeline.
 
 Open **Filters** to change the source, dates or table page size. **From** includes the selected instant and **Until** excludes it. The search form converts local times to UTC. Choose **All sources**, **IRC** or **Community** to filter the results. Community records have their own pages and cursors.

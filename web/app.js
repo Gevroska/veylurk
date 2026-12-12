@@ -1307,8 +1307,8 @@
       return result;
     }
     const legend = node("ul", null, "timeline-legend");
-    const keys = [["positive", "IRC receipt", "Stored first or last positive chat receipt in an IRC segment"], ["inferred", "Uncertain inference"], ["departure", "PART receipt", "Actual PART receipt. Departure time and subsequent absence are unverified."], ["unknown", "Unknown / unloaded evidence"]].filter(([key]) => query.source !== "community" || key === "unknown");
-    if (query.source !== "irc") keys.push(["community", "Community receipt", "Individual Community receipt at its local receipt time. Server freshness is unknown."]);
+    const keys = [["positive", "Seen in chat (IRC)", "Stored first or last positive chat receipt in an IRC segment"], ["inferred", "Uncertain inference"], ["departure", "Chat departure", "Actual PART receipt. Departure time and subsequent absence are unverified."], ["unknown", "Unknown or not loaded"]].filter(([key]) => query.source !== "community" || key === "unknown");
+    if (query.source !== "irc") keys.push(["community", "Community sample", "Individual Community receipt at its local receipt time. Server freshness is unknown."]);
     if (data.broadcast) keys.push(["window", "Broadcast metadata window", `${timelineText(data.broadcast.started_at)} — ${timelineText(data.broadcast.last_live_at)}`]);
     for (const [key, text, tip] of keys) {
       const item = node("li"); if (tip) item.title = tip;
@@ -1486,7 +1486,7 @@
       try { await widenHistoryTimeline(query, loadedStart, loadedEnd, restoreFocus); }
       finally {
         widening = false; zoomOut.disabled = false;
-        if (restoreFocus && $(prefix + "-results").contains(result) && !document.hidden && !$("section-history").hidden) zoomOut.focus({ preventScroll: true });
+        if (restoreFocus && !$(prefix + "-panel").hidden && $(prefix + "-results").contains(result) && !document.hidden && !$("section-history").hidden) zoomOut.focus({ preventScroll: true });
       }
     }, "secondary small timeline-zoom-step");
     const reset = button("Reset", () => setViewport(loadedStart, loadedEnd));
@@ -2267,12 +2267,13 @@
     const broadcasts = rows(data, "broadcasts");
     if (!broadcasts.length) return empty("No matching broadcasts are stored. Metadata may be unavailable; chat collection and its history remain independent.");
     const result = node("div");
-    result.append(node("p", data.association_scope || "Account matches can use positive receipts in the confirmed window or separately labeled uncertain prior-connected inferences. Open the summary to inspect their basis.", "table-note"));
-    result.append(table(["Channel / title", "Reported start", "Last confirmed live", "First not-live report", "Chat evidence"], broadcasts, (item) => {
+    if (query.account) result.append(node("p", "Matches include observed and inferred chat activity. Open a broadcast to see the difference.", "table-note"));
+    result.append(table(["Channel and title", "Started", "Last seen live", "First offline check", "Details"], broadcasts, (item) => {
       const row = node("tr");
       const identity = node("div");
       identity.append(historyLink(item.channel, "", item.channel), node("p", item.title || "Untitled broadcast"), node("span", [item.game_name, item.language].filter(Boolean).join(" · ") || "Category not recorded", "secondary-line"));
-      const evidence = button("View summary / visits / events", () => openBroadcast(item, query, evidence));
+      const evidence = button("Open broadcast", () => openBroadcast(item, query, evidence));
+      evidence.setAttribute("aria-label", "Open broadcast by " + item.channel + " · " + (item.title || "Untitled broadcast"));
       row.append(cell(identity), cell(timestamp(item.started_at), "time"), cell(timestamp(item.last_live_at), "time"), cell(timestamp(item.offline_observed_at), "time"), cell(evidence));
       return row;
     }, `${count(broadcasts.length)} reported broadcasts on this page · missing not-live reports do not prove a broadcast is still live`));
