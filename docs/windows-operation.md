@@ -10,6 +10,14 @@ powershell.exe -NoProfile -File .\Start-Veylurk.ps1
 
 Close the local web page whenever desired; collection continues. Ctrl+C requests a graceful foreground stop. Check the local status page for storage errors and channel coverage. A successful process start does not prove that Twitch supplies useful membership data.
 
+## Ports and data location
+
+Open [the dashboard](http://127.0.0.1:8794) on this computer. Both launchers accept `-Port` for another local port. An occupied port produces an error and leaves the other process alone.
+
+The launchers always use `data\observations.sqlite3` beside the executable and reuse your saved channels. See [Twitch setup](twitch.md) to add Community samples or broadcast titles.
+
+If you run `veylurk.exe` directly, it defaults to `veylurk-data/observations.sqlite3` relative to the working directory. This can look like an empty history if you normally use the launcher. Use `--database` to select the file, repeat `--channel` to seed channels, or set `--run-for-seconds` to 1–3600 for a timed run with graceful shutdown.
+
 ## Optional background operation
 
 To run without a console window, from the extracted package:
