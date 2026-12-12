@@ -19,7 +19,7 @@ Keep PowerShell open to collect in the background. Press **Ctrl+C** to stop.
 
 ## Try it
 
-In **Observation history**, enter an account to see its timeline across channels. Drag to zoom in. Enter just a channel name to see which accounts appeared there.
+In **History**, enter a viewer login to see their timeline across channels. Drag to zoom in or press **−** to load earlier days. Enter just a channel name to see which accounts appeared there.
 
 ## Guides
 

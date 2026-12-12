@@ -1,31 +1,35 @@
 # Search your chat history
 
-Open **Observation history** in the [local dashboard](http://127.0.0.1:8794). Searches use the data on this computer. Veylurk starts recording a channel when you add it.
+Open **History** in the [local dashboard](http://127.0.0.1:8794). Searches use the data on this computer. Veylurk starts recording a channel when you add it.
 
 | To find | Enter |
 | --- | --- |
-| Channels where one account appeared | **Account login** only |
+| Channels where one account appeared | **Viewer login** only |
 | Accounts recorded in a channel | **Channel login** only |
 | When an account appeared in one channel | Both logins |
-| Broadcasts associated with an account | In **Broadcasts**, enter **Viewer / account login** and leave **Channel login (optional)** blank |
+| Broadcasts associated with an account | In **Broadcasts**, enter **Viewer login** and leave **Channel login** blank |
 
 Use exact logins. As you type, Veylurk suggests up to eight stored logins that start with those letters, ignoring case. Matches include Community samples and history from paused or removed channels. Click a name or use the arrow keys and Enter, then submit the search. Escape closes the list. Suggestions never contact Twitch.
 
-**From** includes the selected instant and **Until** excludes it. The search form converts local times to UTC. Choose **All sources**, **IRC** or **Community** to filter the results. Community records have their own pages and cursors.
+**Timeline** opens first for a viewer. Use the channel field to check one particular channel, even if it isn't on the current chart page. Clear that field and search again to compare channels.
+
+For the underlying records, switch to **IRC channels** or **IRC accounts**, **Community samples**, **Visits** or **IRC events**. Each view loads the first time you open it for this search. The IRC list covers only IRC records. A login found only in a Community sample can still appear in the timeline.
+
+Open **Filters** to change the source, dates or table page size. **From** includes the selected instant and **Until** excludes it. The search form converts local times to UTC. Choose **All sources**, **IRC** or **Community** to filter the results. Community records have their own pages and cursors.
 
 ## Read the timeline
 
 Each point marks when Veylurk received a record. Drag horizontally to zoom, or use the zoom and reset buttons. Hover over a point or patterned interval to see the broadcast title if one was recorded. Zooming preserves the search dates. You can load more pages without changing the search.
 
-For a channel, **Inspect chat evidence at a time** lets you check a past instant. A record at that time is direct evidence. An earlier record in an open visit supports only an inference. If neither exists, the result is **Unknown**. You can't select a future time.
+For a channel, open **Channel details**. **Inspect chat evidence at a time** lets you check a past instant. A record at that time is direct evidence. An earlier record in an open visit supports only an inference. If neither exists, the result is **Unknown**. You can't select a future time.
 
 The [timeline guide](timeline.md) explains the symbols, date bounds and paging. The optional [Community model](community-presence-model.md) adds estimates alongside the original points.
 
 ## Find a broadcast
 
-[Set up broadcast metadata](twitch.md#broadcast-metadata) to start recording titles, categories and viewer counts. The channel chart shows individual reports and leaves gaps between them.
+[Set up broadcast metadata](twitch.md#broadcast-metadata) to start recording titles, categories and viewer counts. Open **Channel details → Titles and viewer counts** for the channel chart. It shows individual reports and leaves gaps between them.
 
-Filter **Broadcasts** by account, channel or time, then choose **View summary / visits / events**. The account chart covers the selected dates within the broadcast's reported window, from its reported start through its last confirmed live check. An inferred association can rely on an earlier observation in the same session. Its timestamp stays visible.
+Choose **Find broadcasts** after a search to carry the viewer and channel into **Broadcasts**. Open a stream to explore the timeline or individual tables. Use **Back to broadcasts** to return to the same results page. The account chart covers the selected dates within the broadcast's reported window, from its reported start through its last confirmed live check. An inferred association can rely on an earlier observation in the same session. Its timestamp stays visible.
 
 Count accounts, visits and records separately. If a single account leaves and returns, it can have two visits and many records. A visit can start before your search window or end after it. The summary distinguishes accounts recorded inside the window from those inferred from earlier records.
 

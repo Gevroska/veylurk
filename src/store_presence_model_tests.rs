@@ -102,6 +102,25 @@ async fn context_and_broadcast_projection_match_the_same_channel_axis() {
             .await,
         Err(StoreError::Invalid)
     ));
+    let exact_limit = PresenceModelQuery {
+        broadcast_id: Some(1),
+        from: Some("2023-12-01T02:02:00+02:00".into()),
+        to: Some("2024-01-01T00:02:00Z".into()),
+        ..query()
+    };
+    let response = store.community_presence(exact_limit.clone()).await.unwrap();
+    assert_eq!(response.effective_range.from, "2024-01-01T00:01:00.000Z");
+    assert_eq!(response.effective_range.to, "2024-01-01T00:02:00.000Z");
+    // The prospective broadcast overlap is only two minutes. Validate the original window.
+    assert!(matches!(
+        store
+            .community_presence(PresenceModelQuery {
+                to: Some("2024-01-01T00:03:00Z".into()),
+                ..exact_limit
+            })
+            .await,
+        Err(StoreError::Invalid)
+    ));
     assert!(matches!(
         store
             .community_presence(PresenceModelQuery {

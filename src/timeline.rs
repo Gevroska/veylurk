@@ -5,7 +5,7 @@ use crate::{
     store::{normalize, now, Store, StoreError},
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 pub const EXPLANATION: &str = "Positive points are first/last retained JOIN or NAMES receipt endpoints, not every receipt or exact arrival times. PART points are actual departure receipts, including standalone PART receipts; they do not establish subsequent absence. Patterned intervals infer chat connection after a positive receipt until the earliest recorded PART, collection gap, session cutoff, or window end. Ambiguous NAMES and inconsistent or backwards clocks have points only. All other time is unknown. Receipt times do not establish video viewing, watch time, or calibrated confidence. The axis is pinned across pages; retained visits can still change between requests, so this is not a frozen evidence snapshot.";
@@ -19,8 +19,22 @@ pub struct TimelineQuery {
     pub broadcast_id: Option<i64>,
     pub from: Option<String>,
     pub to: Option<String>,
+    /// Resolve the start of the first page from retained receipts.
+    pub range: Option<TimelineRangeSelection>,
     pub limit: Option<usize>,
     pub before: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimelineRangeSelection {
+    All,
+}
+
+#[derive(Clone, Copy)]
+enum RangePolicy {
+    Evidence,
+    CommunityModel,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +120,69 @@ fn datetime(value: &str) -> Result<DateTime<Utc>, StoreError> {
 
 fn format_stamp(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+// Dedicated statements let both sources use their scope's UTC index in the same snapshot.
+// The lower bound excludes NULL and dates outside the four-digit UTC projection.
+const FIRST_RECEIPTS_SQL: &str = "SELECT (
+    SELECT received_at_utc FROM observations INDEXED BY observations_utc
+    WHERE received_at_utc>=?2 AND received_at_utc<?1 ORDER BY received_at_utc LIMIT 1
+), (
+    SELECT received_at_utc FROM community_samples INDEXED BY community_samples_receipt
+    WHERE received_at_utc>=?2 AND received_at_utc<?1 AND outcome='success'
+    ORDER BY received_at_utc LIMIT 1
+)";
+const FIRST_CHANNEL_RECEIPTS_SQL: &str = "SELECT (
+    SELECT received_at_utc FROM observations INDEXED BY observations_channel_utc
+    WHERE channel=?3 AND received_at_utc>=?2 AND received_at_utc<?1
+    ORDER BY received_at_utc LIMIT 1
+), (
+    SELECT received_at_utc FROM community_samples INDEXED BY community_samples_channel_receipt
+    WHERE channel=?3 AND received_at_utc>=?2 AND received_at_utc<?1 AND outcome='success'
+    ORDER BY received_at_utc LIMIT 1
+)";
+
+fn earliest_retained_receipt(
+    conn: &Connection,
+    channel: Option<&str>,
+    cutoff: &str,
+) -> Result<Option<String>, StoreError> {
+    const FIRST_UTC_STAMP: &str = "0000-01-01T00:00:00.000Z";
+    let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Option<String>, Option<String>)> {
+        Ok((row.get(0)?, row.get(1)?))
+    };
+    let (irc, community) = if let Some(channel) = channel {
+        conn.query_row(
+            FIRST_CHANNEL_RECEIPTS_SQL,
+            params![cutoff, FIRST_UTC_STAMP, channel],
+            read,
+        )?
+    } else {
+        conn.query_row(FIRST_RECEIPTS_SQL, params![cutoff, FIRST_UTC_STAMP], read)?
+    };
+    Ok(irc.into_iter().chain(community).min())
+}
+
+fn ordered_range_start(
+    from: Option<String>,
+    to: &str,
+    policy: RangePolicy,
+) -> Result<String, StoreError> {
+    let from = match from {
+        Some(from) => from,
+        None => stamp(&format_stamp(
+            datetime(to)?
+                .checked_sub_signed(Duration::days(7))
+                .ok_or(StoreError::Invalid)?,
+        ))?,
+    };
+    if from.as_str() >= to
+        || matches!(policy, RangePolicy::CommunityModel)
+            && datetime(to)?.signed_duration_since(datetime(&from)?) > Duration::days(31)
+    {
+        return Err(StoreError::Invalid);
+    }
+    Ok(from)
 }
 
 struct RawInterval {
@@ -241,13 +318,22 @@ impl RawInterval {
 
 impl Store {
     pub async fn timeline(&self, query: TimelineQuery) -> Result<Timeline, StoreError> {
-        self.timeline_at(query, now()).await
+        self.timeline_at(query, now(), RangePolicy::Evidence).await
+    }
+
+    pub(crate) async fn community_model_axis(
+        &self,
+        query: TimelineQuery,
+    ) -> Result<Timeline, StoreError> {
+        self.timeline_at(query, now(), RangePolicy::CommunityModel)
+            .await
     }
 
     async fn timeline_at(
         &self,
         query: TimelineQuery,
         generated_at: String,
+        policy: RangePolicy,
     ) -> Result<Timeline, StoreError> {
         let account = query.account.as_deref().map(normalize).transpose()?;
         if account.is_none()
@@ -266,6 +352,15 @@ impl Store {
         {
             return Err(StoreError::Invalid);
         }
+        let all_history = matches!(query.range, Some(TimelineRangeSelection::All));
+        if all_history
+            && (query.from.is_some()
+                || query.before.is_some()
+                || query.broadcast_id.is_some()
+                || matches!(policy, RangePolicy::CommunityModel))
+        {
+            return Err(StoreError::Invalid);
+        }
         let supplied_from = query.from.as_deref().map(stamp).transpose()?;
         let supplied_to = query.to.as_deref().map(stamp).transpose()?;
         let generated_at = stamp(&generated_at)?;
@@ -275,7 +370,7 @@ impl Store {
                     Ok(TimelineBroadcast { id:r.get(0)?,channel:r.get(1)?,started_at:r.get(2)?,last_live_at:r.get(3)? })
                 }).optional()?.ok_or(StoreError::NotFound)?)
             } else { None };
-            let broadcast_end = if let Some(broadcast) = &broadcast {
+            let broadcast_bounds = if let Some(broadcast) = &broadcast {
                 if channel.as_ref().is_some_and(|channel| channel != &broadcast.channel) {
                     return Err(StoreError::Invalid);
                 }
@@ -283,21 +378,24 @@ impl Store {
                 let start = stamp(&broadcast.started_at)?;
                 let end = stamp(&broadcast.last_live_at)?;
                 if start > end { return Err(StoreError::Invalid); }
-                Some(stamp(&format_stamp(datetime(&end)?.checked_add_signed(Duration::milliseconds(1)).ok_or(StoreError::Invalid)?))?)
+                let end = datetime(&end)?
+                    .checked_add_signed(Duration::milliseconds(1))
+                    .ok_or(StoreError::Invalid)?;
+                let end = stamp(&format_stamp(end))?;
+                Some((start, end))
             } else { None };
-            let to = supplied_to.or_else(|| broadcast_end.clone()).unwrap_or_else(|| generated_at.clone());
-            let from = match supplied_from {
-                Some(from) => from,
-                None => stamp(&format_stamp(datetime(&to)?.checked_sub_signed(Duration::days(7)).ok_or(StoreError::Invalid)?))?,
+            let requested_to = supplied_to
+                .or_else(|| broadcast_bounds.as_ref().map(|(_, end)| end.clone()))
+                .unwrap_or_else(|| generated_at.clone());
+            let mut to = requested_to.clone().min(generated_at.clone());
+            let mut from = if all_history {
+                earliest_retained_receipt(conn, channel.as_deref(), &to)?.unwrap_or_else(|| to.clone())
+            } else {
+                // Validate the caller's original bounds before applying either clip.
+                ordered_range_start(supplied_from, &requested_to, policy)?
             };
-            // Validate the caller's original bounds before clipping to broadcast/current time.
-            if from >= to || datetime(&to)?.signed_duration_since(datetime(&from)?) > Duration::days(31) {
-                return Err(StoreError::Invalid);
-            }
-            let mut from = from;
-            let mut to = to.min(generated_at.clone());
-            if let (Some(broadcast), Some(end)) = (&broadcast, broadcast_end) {
-                from = from.max(broadcast.started_at.clone());
+            if let Some((start, end)) = broadcast_bounds {
+                from = from.max(start);
                 to = to.min(end);
             }
             let empty = from >= to;

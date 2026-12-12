@@ -12,7 +12,7 @@ The two optional features work independently. Signing in to the website doesn't 
 
 ## Community samples
 
-1. In **Collection health**, choose **Open Twitch sign-in**. This pauses Community collection.
+1. In **Health**, expand **Sampling settings and Twitch sign-in** and choose **Open Twitch sign-in**. This pauses Community collection.
 2. Sign in only in the Twitch window that Veylurk opens.
 3. Set **Community collection** to **Enabled**, choose a cadence and click **Save Community settings**.
 4. Click **Resume Community collection**. Closing the sign-in window leaves the collector paused.
@@ -23,7 +23,7 @@ Veylurk opens one embedded browser at a time and closes it after each sample. It
 
 New installations start with collection disabled and **Adaptive** selected, with a five-minute baseline. **Adaptive** uses the last saved response to shorten the target interval for larger chats. Small or unknown chats use the baseline. **Fixed** uses the same target for each channel. Installations that predate adaptive sampling keep their fixed cadence when upgraded.
 
-The collector takes turns across channels, leaves at least 30 seconds between jobs and backs off after failures. An access denial can pause collection across restarts. Compare each channel's target and actual interval in **Collection health**. See [sampling cadence](community-cadence.md) for the calculation and [automatic recovery](community-autorecovery.md) for retry behavior.
+The collector takes turns across channels, leaves at least 30 seconds between jobs and backs off after failures. An access denial can pause collection across restarts. Compare each channel's target and actual interval in **Health**. See [sampling cadence](community-cadence.md) for the calculation and [automatic recovery](community-autorecovery.md) for retry behavior.
 
 ### How should I read the estimates?
 

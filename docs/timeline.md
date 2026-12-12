@@ -4,15 +4,19 @@ An account timeline shows received Twitch chat evidence on a shared time axis. I
 
 ## Use the chart
 
-In **Observation history**, enter an exact account login and search. Leave the channel field empty to compare channels, or enter a channel to inspect that pair. The existing From and Until controls select the time window.
+In **History**, search for a **Viewer login** to compare channels. Add a **Channel login** to check a particular pair. Open **Filters** to set local search dates.
 
-In **Broadcasts**, enter the viewer's exact login in **Viewer / account login** and leave **Channel login (optional)** empty to list associated broadcasts across all channels. Add a channel only to restrict that account's results to one streamer. Open a broadcast's evidence summary for its account timeline, restricted to the intersection of the selected dates and the broadcast's reported start through its last confirmed live check. An offline check does not extend that window.
+The timeline starts with the latest seven days when both dates are blank. Use **Range** to choose 7, 14, 28, 30, 56 or 90 days, enter **Custom dates** in UTC, or choose **All retained history**. Presets end at the search's Until date, or now if blank. All retained history starts at the earliest stored collection evidence in the database, or in the selected channel if one is set. The other results keep their own search dates.
 
-The default window is seven days, with a maximum of 31 days per query. Choose narrower date bounds when inspecting older history. The chart displays the effective dates returned by the server. Broadcasts shorter than the selected window use their own reported bounds.
+Choose **Find broadcasts** to see associated streams. The chart for an individual broadcast stays within the requested dates and the reported start through the last confirmed live check. An offline check doesn't extend that window.
 
 Each page contains at most 25 timeline records in the interface. The API accepts up to 100. Use the page controls to inspect more evidence. The full search period stays fixed while changing pages, but collection can update derived visits between requests; pages are not an immutable snapshot. A partial page is labelled as partial: evidence outside the displayed page must not be interpreted as missing from the database.
 
-Hold the primary mouse button inside the plot and drag horizontally between two times to zoom into that interval. Either direction works. **Zoom in**, **Zoom out** and **Reset zoom** also work from the keyboard. Zoom changes the visible portion of the loaded evidence, keeps the search dates and page cursors intact, and persists while paging through the same search. A new search or selected broadcast resets it. Clipped intervals do not create receipt markers at the zoom edges, and unloaded time remains unknown.
+Drag horizontally across a period or press **+** to zoom in. Press **−** to zoom out. Once you reach the edges of the loaded chart, another press loads an earlier start while keeping the end fixed. For example, the default seven days expand to 14 and then 28 days. A failed request keeps the previous chart available.
+
+**Reset** fits the current page's loaded time range. **Load visible range** fetches records for just the zoomed period. Paging keeps the same dates. A new search or broadcast resets the view. Clipping never adds markers at an edge.
+
+Open **Community model estimates** below the plot to calculate estimates. The initial search skips this calculation. Expand the IRC or Community evidence sections to build their detailed tables.
 
 Hover over a positive receipt point or a patterned interval, or focus a supported shape with the keyboard, to inspect the recorded broadcast title for that channel and time. A point uses its exact receipt timestamp; a patterned interval uses the selected horizontal position. The details distinguish the selected time, the metadata check time and the first recorded time of that title. Between metadata checks, **Last reported title** is a historical snapshot, not a verified title change time.
 

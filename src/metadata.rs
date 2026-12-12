@@ -24,6 +24,8 @@ use tokio::sync::{watch, RwLock};
 const ASSOCIATION: &str = "Positive IRC or Community receipts between the reported broadcast start and last confirmed live check are observed evidence. Community receipt counts and timestamps are separate from IRC observations and visits. Earlier IRC receipts in the same session without a recorded departure or gap are separately labelled uncertain prior-connected inferences. Receipt time is not event occurrence time; no result proves video watching or continuous presence. Collection gaps remain unknown.";
 const MAX_STREAM_PAGES: usize = 4;
 const MAX_CURSOR_BYTES: usize = 4096;
+const VALID_PRIOR_VISIT: &str = "start_basis<>'uncertain_names' AND out_of_order=0
+    AND COALESCE(end_basis,'open')<>'out_of_order'";
 #[path = "metadata_point.rs"]
 mod point;
 const SCHEMA: &str = "
@@ -70,7 +72,16 @@ struct Health {
 pub async fn initialize(store: Store) -> Result<Metadata, StoreError> {
     store
         .call_write(Operation::MetadataInitialize, |conn| {
-            conn.execute_batch(SCHEMA)?;
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(SCHEMA)?;
+            // Retained visits remain unchanged. The partial index serves both
+            // open visits and visits closed after the search window starts.
+            transaction.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS history_visits_broadcast_prior
+                 ON history_visits(account,channel,closed_at,first_observed_at,session_id)
+                 WHERE {VALID_PRIOR_VISIT};"
+            ))?;
+            transaction.commit()?;
             Ok(())
         })
         .await?;
@@ -120,6 +131,22 @@ fn database_error(error: StoreError) -> (StatusCode, Json<Value>) {
         ),
     )
 }
+
+fn broadcast_query_error(error: StoreError) -> (StatusCode, Json<Value>) {
+    if matches!(&error, StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+        if code.extended_code == rusqlite::ffi::SQLITE_INTERRUPT)
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":{
+                "code":"metadata_query_timeout",
+                "message":"The broadcast history query took too long. Retry or narrow your filters."
+            }})),
+        );
+    }
+    database_error(error)
+}
+
 fn bad_query() -> (StatusCode, Json<Value>) {
     (
         StatusCode::BAD_REQUEST,
@@ -151,15 +178,6 @@ enum EvidenceSource {
     Community,
 }
 
-impl EvidenceSource {
-    fn code(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Irc => "irc",
-            Self::Community => "community",
-        }
-    }
-}
 impl Search {
     fn normalized(mut self) -> Result<Self, (StatusCode, Json<Value>)> {
         for field in [&mut self.channel, &mut self.account] {
@@ -342,18 +360,115 @@ async fn status(State(service): State<Metadata>) -> ApiResult {
     ))
 }
 
+// Stored timestamps have millisecond precision. Include the last confirmed live
+// check and exclude the requested upper bound. The broadcast filters and the
+// validated date range put the clipped window start before that upper bound.
+fn broadcast_search_sql(query: &Search) -> String {
+    let mut sql = format!("SELECT {BROADCAST_COLUMNS} FROM metadata_broadcasts b WHERE 1");
+    if query.channel.is_some() {
+        sql.push_str(" AND b.channel=?1");
+    }
+    if query.before.is_some() {
+        sql.push_str(" AND b.id<?2");
+    }
+    if query.from.is_some() {
+        sql.push_str(" AND b.last_live_at>=?4");
+    }
+    if query.to.is_some() {
+        sql.push_str(" AND b.started_at<?5");
+    }
+
+    let account = query.account.is_some();
+    let irc = account && !matches!(query.source, EvidenceSource::Community);
+    let community = matches!(query.source, EvidenceSource::Community)
+        || (account && matches!(query.source, EvidenceSource::All));
+    let window_start = "MAX(b.started_at,COALESCE(?4,b.started_at))";
+    let irc_end = if query.to.is_some() {
+        " AND o.received_at_utc<?5"
+    } else {
+        ""
+    };
+    let community_end = if query.to.is_some() {
+        " AND cs.received_at_utc<?5"
+    } else {
+        ""
+    };
+
+    if irc || community {
+        sql.push_str(" AND (");
+    }
+    if irc {
+        let prior_visit = format!(
+            "SELECT 1 FROM history_visits v INDEXED BY history_visits_broadcast_prior
+             JOIN sessions s ON s.id=v.session_id
+             WHERE v.account=?3 AND v.channel=b.channel AND v.first_observed_at<{window_start}
+               AND {VALID_PRIOR_VISIT} AND (s.ended_at IS NULL OR s.ended_at>{window_start})"
+        );
+        // Separate open and closed visits so each half seeks on the closure key.
+        sql.push_str(&format!(
+            "EXISTS(SELECT 1 FROM observations o INDEXED BY observations_account_utc
+             WHERE o.account=?3 AND o.channel=b.channel AND o.kind IN ('names','join')
+               AND o.received_at_utc>={window_start} AND o.received_at_utc<=b.last_live_at{irc_end})
+             OR EXISTS({prior_visit} AND v.closed_at IS NULL
+                       UNION ALL {prior_visit} AND v.closed_at>{window_start})"
+        ));
+    }
+    if community {
+        if irc {
+            sql.push_str(" OR ");
+        }
+        if account {
+            // Insertion enforces that the member and sample have the same channel.
+            // Skip the sample time range entirely when this login has no room history.
+            sql.push_str(
+                "(EXISTS(SELECT 1 FROM community_members INDEXED BY community_members_account_channel_member_sample
+                 WHERE account=?3 AND channel=b.channel) AND ",
+            );
+        }
+        let member_match = if account { " AND cm.account=?3" } else { "" };
+        sql.push_str(&format!(
+            "EXISTS(SELECT 1 FROM community_samples cs INDEXED BY community_samples_channel_receipt
+             WHERE cs.channel=b.channel AND cs.outcome='success'
+               AND cs.received_at_utc>={window_start} AND cs.received_at_utc<=b.last_live_at{community_end}
+               AND EXISTS(SELECT 1 FROM community_members cm WHERE cm.sample_id=cs.id{member_match}))"
+        ));
+        if account {
+            sql.push(')');
+        }
+    }
+    if irc || community {
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY b.id DESC LIMIT ?6");
+    sql
+}
+
 async fn broadcasts(State(service): State<Metadata>, Query(query): Query<Search>) -> ApiResult {
     let query = query.normalized()?;
     let source = query.source;
     let limit = query.limit.unwrap_or(100) as usize;
-    // Both stored timestamp projections have millisecond precision: <= last_live_at
-    // is exactly the half-open bound < last_live_at + 1 ms, including the last check.
-    let mut rows = service.store.call_read(Operation::Query, move |conn| {
-        let sql = format!("SELECT {BROADCAST_COLUMNS} FROM metadata_broadcasts b WHERE (?1 IS NULL OR b.channel=?1) AND (?2 IS NULL OR b.id<?2) AND ((?7<>'community' AND (?3 IS NULL OR EXISTS(SELECT 1 FROM observations o WHERE o.channel=b.channel AND o.account=?3 AND o.kind IN ('names','join') AND o.received_at_utc>=b.started_at AND o.received_at_utc<=b.last_live_at AND (?5 IS NULL OR o.received_at_utc>=?5) AND (?6 IS NULL OR o.received_at_utc<?6)) OR EXISTS(SELECT 1 FROM history_visits v JOIN sessions s ON s.id=v.session_id WHERE v.channel=b.channel AND v.account=?3 AND v.first_observed_at<MAX(b.started_at,COALESCE(?5,b.started_at)) AND v.start_basis<>'uncertain_names' AND v.out_of_order=0 AND COALESCE(v.end_basis,'open')<>'out_of_order' AND (v.closed_at IS NULL OR v.closed_at>MAX(b.started_at,COALESCE(?5,b.started_at))) AND (s.ended_at IS NULL OR s.ended_at>MAX(b.started_at,COALESCE(?5,b.started_at))) AND (?6 IS NULL OR MAX(b.started_at,COALESCE(?5,b.started_at))<?6)))) OR (?7<>'irc' AND EXISTS(SELECT 1 FROM community_samples cs INDEXED BY community_samples_channel_receipt CROSS JOIN community_members cm ON cm.sample_id=cs.id WHERE cs.channel=b.channel AND cs.outcome='success' AND (?3 IS NULL OR cm.account=?3) AND cs.received_at_utc>=MAX(b.started_at,COALESCE(?5,b.started_at)) AND cs.received_at_utc<=b.last_live_at AND (?6 IS NULL OR cs.received_at_utc<?6)))) AND (?5 IS NULL OR b.last_live_at>=?5) AND (?6 IS NULL OR b.started_at<?6) ORDER BY b.id DESC LIMIT ?4");
-        let mut statement = conn.prepare(&sql)?;
-        let rows = statement.query_map(params![query.channel,query.before,query.account,limit+1,query.from,query.to,source.code()], broadcast_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }).await.map_err(database_error)?;
+    let sql = broadcast_search_sql(&query);
+    let mut rows = service
+        .store
+        .call_read(Operation::Query, move |conn| {
+            let mut statement = conn.prepare_cached(&sql)?;
+            let rows = statement
+                .query_map(
+                    params![
+                        query.channel,
+                        query.before,
+                        query.account,
+                        query.from,
+                        query.to,
+                        limit + 1
+                    ],
+                    broadcast_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(broadcast_query_error)?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     let next_before = if more {

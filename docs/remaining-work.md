@@ -1,8 +1,28 @@
 # Requirements and remaining work
 
-Updated: 2026-11-02 (Europe/Paris).
+Updated: 2026-12-12 (Europe/Paris).
 
 The owner has authorized implementation of the remaining features. The earlier review-only restriction and Astra-only allocation are superseded. Current AGENTS.md governs coordination: Sol High/XHigh handles implementation, testing, integration and delivery; Astra XHigh receives bounded complex scoping or critical analysis when justified.
+
+## Viewer search and navigation
+
+The default screen should show a viewer timeline after a single search. The chart must let people expand the period beyond seven days without typing dates. Channel searches and date filters remain available. Look up visits, raw events, table pages, model estimates and diagnostics only when requested. Put Community status, current issues and per-channel timing before technical diagnostics. Keep channel management separate from history.
+
+The Broadcasts list must preserve account, channel, source, time and cursor semantics on large histories. Verify sparse and absent account lookups against unrelated rosters and old visits. Keep timeouts distinct from other storage failures. The [history guide](history.md) describes the user flow. Production rollout is separate.
+
+## Flexible observation timeline
+
+Astra's implementation plan separates three operations:
+
+1. Let the raw timeline accept ordered custom dates and resolve an all-history
+   start through the existing IRC and Community timestamp indexes. Keep page
+   sizes, read budgets, normalized bounds, and broadcast clipping.
+2. Add chart-only presets, exact date fields, and a way to reload the zoomed
+   period. Pin the effective dates during paging. Keep the 31-day Community
+   model limit and make partial evidence visible.
+3. Validate wide and historical windows with synthetic data, including
+   pagination, old evidence after zoom, empty results, and the original
+   broadcast and model rules. Qualify changes separately from production.
 
 ## Product scope and collection decision
 

@@ -161,6 +161,123 @@ async fn community_broadcast_search_is_source_filtered_deduplicated_and_cursor_s
 }
 
 #[tokio::test]
+async fn exact_account_search_skips_unrelated_rosters_and_old_visits() {
+    let (_directory, store, metadata) = fixture().await;
+    store
+        .call_write(Operation::MetadataWrite, |conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<71)
+                 INSERT INTO metadata_broadcasts
+                 SELECT 100+i,'dense-'||i,'busy'||(i%12),'Fixture','','en',
+                        printf('2024-01-02T%02d:%02d:00.000Z',i/12,5*(i%12)),
+                        printf('2024-01-02T%02d:%02d:00.000Z',i/12,5*(i%12)),
+                        printf('2024-01-02T%02d:%02d:59.000Z',i/12,5*(i%12)),NULL FROM n;
+                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8)
+                 INSERT INTO community_samples(id,run_id,job_id,channel,started_at_utc,received_at_utc,outcome)
+                 SELECT b.id*10+n.i,1,b.id*10+n.i,b.channel,b.started_at,
+                        substr(b.started_at,1,16)||printf(':%02d.000Z',n.i),'success'
+                 FROM metadata_broadcasts b CROSS JOIN n WHERE b.id>=100;
+                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<64)
+                 INSERT INTO community_members(sample_id,channel,account,roles)
+                 SELECT s.id,s.channel,'noise'||n.i,32 FROM community_samples s CROSS JOIN n WHERE s.id>=1000;
+                 INSERT INTO community_members(sample_id,channel,account,roles)
+                 SELECT id,channel,'sparse',32 FROM community_samples WHERE id IN (1048,1678);
+                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+                 INSERT INTO history_visits(id,account,channel,session_id,first_observed_at,last_observed_at,
+                    first_observation_id,last_observation_id,closed_at,start_basis,end_basis,positive_observation_count)
+                 SELECT 2000+i,'old','busy4',sessions.id,
+                        '2024-01-01T00:01:00.000Z','2024-01-01T00:01:00.000Z',
+                        2000+i,2000+i,'2024-01-01T00:02:00.000Z','join','part',1
+                 FROM n CROSS JOIN sessions;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Force interruption at the first progress callback (10,000 SQLite instructions)
+    // so the regression checks query work independent of machine or disk speed.
+    for (uri, expected) in [
+        ("/api/broadcasts?account=absent", &[][..]),
+        ("/api/broadcasts?account=sparse", &[167, 104][..]),
+        ("/api/broadcasts?account=old&source=irc", &[][..]),
+        ("/api/broadcasts?account=busy4", &[][..]),
+        (
+            "/api/broadcasts?channel=busy4",
+            &[164, 152, 140, 128, 116, 104][..],
+        ),
+    ] {
+        store.expire_next_query_for_test();
+        let result = get(&metadata, uri).await;
+        assert_eq!(broadcast_ids(&result), expected);
+        assert!(result["next_before"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn broadcast_search_uses_closed_visits_before_but_not_at_departure() {
+    let (_directory, store, metadata) = fixture().await;
+    let session = store
+        .call_read(Operation::Query, |conn| {
+            Ok(conn.query_row("SELECT id FROM sessions", [], |row| row.get::<_, i64>(0))?)
+        })
+        .await
+        .unwrap();
+    store
+        .append(
+            session,
+            vec![store::NewObservation {
+                channel: "room".into(),
+                account: Some("prior".into()),
+                kind: "part".into(),
+                received_at: "2024-01-01T00:15:00Z".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broadcast_ids(&get(&metadata, "/api/broadcasts?account=prior&source=irc").await),
+        [1]
+    );
+    let clipped = get(
+        &metadata,
+        "/api/broadcasts?account=prior&source=irc&from=2024-01-01T00:15:00Z",
+    )
+    .await;
+    assert!(broadcast_ids(&clipped).is_empty());
+}
+
+#[tokio::test]
+async fn broadcast_search_timeout_has_a_retryable_response() {
+    let (_directory, store, metadata) = fixture().await;
+    store
+        .call_write(Operation::MetadataWrite, |conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+                 INSERT INTO metadata_broadcasts
+                 SELECT i+4,'expired-'||i,'room','Fixture','','en',
+                        '2024-01-02T00:00:00.000Z','2024-01-02T00:00:00.000Z',
+                        '2024-01-02T00:01:00.000Z',NULL FROM n;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let uri = "/api/broadcasts?account=absent";
+    store.expire_next_query_for_test();
+    let response = metadata
+        .router()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "metadata_query_timeout");
+    assert!(broadcast_ids(&get(&metadata, uri).await).is_empty());
+}
+
+#[tokio::test]
 async fn community_associations_clip_to_channel_and_half_open_receipt_window() {
     let (_directory, _store, metadata) = fixture().await;
     for account in ["too_early", "too_late", "wrong_channel"] {

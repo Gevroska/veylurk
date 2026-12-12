@@ -5,9 +5,13 @@
   const clock = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "medium" });
   const timelineClock = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "long" });
   const timelineDay = new Intl.DateTimeFormat("en", { month: "short", day: "numeric" });
+  const timelineYearDay = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" });
   const timelineTime = new Intl.DateTimeFormat("en", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const millisecondsPerDay = 86_400_000;
+  const modelRangeLimit = 31 * millisecondsPerDay;
   const numbers = new Intl.NumberFormat();
   const pendingChannels = new Set();
+  const expandedChannels = new Set();
   const loginSuggestions = [];
   let channels = [];
   let metadata = null;
@@ -28,6 +32,7 @@
   let collectorStatus = null;
   let activeTimelineCancel = null;
   let communityStatus = null;
+  let lastCommunityPaused = false;
   let communitySettings = null;
   let communityDirty = false;
   let communitySaving = false;
@@ -97,20 +102,23 @@
     return result;
   }
 
-  function localTime(id, required = false) {
+  function dateInput(id, { required = false, utc = false } = {}) {
     const raw = $(id).value.trim();
     if (!raw && !required) return "";
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(raw)) throw new Error("Enter a valid local date and time.");
-    const date = new Date(raw);
-    if (!Number.isFinite(date.getTime())) throw new Error("Enter a valid local date and time.");
-    const [year, month, day, hour, minute, second = 0] = raw.split(/[-T:]/).map(Number);
-    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day || date.getHours() !== hour || date.getMinutes() !== minute || date.getSeconds() !== second) throw new Error("This local date and time does not exist. Check the date or daylight-saving transition.");
+    const invalid = utc ? "Enter a valid UTC date and time." : "Enter a valid local date and time.";
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/.test(raw)) throw new Error(invalid);
+    const date = new Date(utc ? raw + "Z" : raw);
+    if (!Number.isFinite(date.getTime())) throw new Error(invalid);
+    const [wholeSeconds, fraction = ""] = raw.split(".");
+    const expected = (wholeSeconds.length === 16 ? wholeSeconds + ":00" : wholeSeconds) + "." + fraction.padEnd(3, "0") + "Z";
+    const clockTime = utc ? date : new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+    if (clockTime.toISOString() !== expected) throw new Error(utc ? invalid : "This local date and time does not exist. Check the date or daylight-saving transition.");
     return date.toISOString();
   }
 
   function timeRange(prefix) {
-    const from = localTime(prefix + "-from");
-    const to = localTime(prefix + "-to");
+    const from = dateInput(prefix + "-from");
+    const to = dateInput(prefix + "-to");
     if (from && to && Date.parse(to) <= Date.parse(from)) throw new Error("The end time must be later than the start time.");
     return { from, to };
   }
@@ -325,7 +333,8 @@
   function showSection() {
     if (activeTimelineCancel) activeTimelineCancel();
     const requested = location.hash.slice(1);
-    const section = ["channels", "history", "broadcasts", "health"].includes(requested) ? requested : "channels";
+    const section = ["channels", "history", "broadcasts", "health"].includes(requested) ? requested : "history";
+    if ($("section-" + section).hidden) window.scrollTo?.(0, 0);
     for (const suggestions of loginSuggestions) if (suggestions.section !== section) suggestions.dismiss();
     for (const name of ["channels", "history", "broadcasts", "health"]) $("section-" + name).hidden = name !== section;
     for (const link of document.querySelectorAll("[data-section]")) {
@@ -356,7 +365,11 @@
     const container = $("channels-results");
     const focused = document.activeElement;
     const focusKey = focused && container.contains(focused) ? focused.dataset.channelAction : null;
-    const scrollLeft = container.querySelector(".table-wrap")?.scrollLeft || 0;
+    const oldList = container.querySelector(".table-wrap");
+    const scrollLeft = oldList?.scrollLeft || 0;
+    const scrollTop = oldList?.scrollTop || 0;
+    $("start-tracking").hidden = channels.length !== 0;
+    if (!channels.length) $("add-panel").open = true;
     const tracked = channels.filter((channel) => channel.tracked !== false);
     $("channel-count").textContent = `${count(tracked.length)} tracked · ${count(channels.length - tracked.length)} history only`;
     if (!channels.length) {
@@ -391,8 +404,18 @@
       const evidenceReceipt = receiptFor(channel);
       const receiptAge = evidenceReceipt ? Date.now() - Date.parse(evidenceReceipt) : NaN;
       const quality = policyPaused ? "Current offline metadata pauses chat observation; metadata checks continue." : historical || !channel.enabled ? "Collection inactive; retained evidence only." : collectionState === "unavailable" ? "Membership evidence unavailable; completeness unknown." : collectionState === "gap" ? "Recorded collection gap; continuity is unknown." : !Number.isFinite(receiptAge) ? "No recent positive receipts; coverage unknown. Silence is inconclusive." : receiptAge >= 300000 ? "No recent positive receipts; silence is inconclusive. Completeness remains unknown." : "Recent receipt; membership completeness remains unknown.";
-      state.append(node("span", quality, "secondary-line"));
-      if (room && room.last_positive_at) state.append(node("span", `Latest positive receipt: ${timestamp(room.last_positive_at).textContent}`, "secondary-line"));
+      const explanation = node("details", null, "channel-quality");
+      explanation.open = expandedChannels.has(channel.login);
+      explanation.addEventListener("toggle", () => {
+        if (!container.contains(explanation)) return;
+        if (explanation.open) expandedChannels.add(channel.login);
+        else expandedChannels.delete(channel.login);
+      });
+      const qualityToggle = node("summary", "Details");
+      qualityToggle.dataset.channelAction = JSON.stringify([channel.login, "quality"]);
+      explanation.append(qualityToggle, node("span", quality, "secondary-line"));
+      state.append(explanation);
+      if (room && room.last_positive_at) explanation.append(node("span", `Latest positive receipt: ${timestamp(room.last_positive_at).textContent}`, "secondary-line"));
       const control = (text, action, handler, className = "secondary small") => {
         const result = button(text, handler, className);
         result.dataset.channelAction = JSON.stringify([channel.login, action]);
@@ -400,7 +423,6 @@
         return result;
       };
       const actions = node("div", null, "actions-inner");
-      actions.append(control("History", "history", () => openHistory("", channel.login)));
       if (historical) {
         actions.append(control("Track again", "tracking", () => mutateChannel(channel.login, "track")));
       } else {
@@ -415,6 +437,7 @@
     content.dataset.channelAction = "table";
     container.replaceChildren(content);
     content.scrollLeft = scrollLeft;
+    content.scrollTop = scrollTop;
     if (focusKey) {
       const replacement = [...container.querySelectorAll("[data-channel-action]")].find((element) => element.dataset.channelAction === focusKey);
       (replacement || content).focus({ preventScroll: true });
@@ -535,6 +558,13 @@
     const enabled = Array.isArray(status.enabled_channels) ? status.enabled_channels.length : status.enabled_channels;
     const readiness = Number.isFinite(connected) && Number.isFinite(enabled) && connected < enabled ? `${count(enabled)} enabled; some channels are joining or unavailable. Check Channels for details.` : `${count(enabled)} enabled for tracking`;
     const storageBusy = status.storage_health === "read_wait_timeout";
+    const overview = $("health-overview");
+    overview.classList.remove("stale");
+    overview.replaceChildren(
+      metric("Chat collector", label(status.state), status.last_error || ""),
+      metric("Connected channels", count(connected) + " / " + count(enabled)),
+      metric("Storage", storageBusy ? "Busy" : status.storage_health === "unavailable" ? "Unavailable" : bytes(status.storage_bytes))
+    );
     grid.append(metric("Collector", label(status.state), "Chat collection status"), metric("Connected channels", count(connected), readiness), metric("Local storage", storageBusy ? "Busy" : status.storage_health === "unavailable" ? "Unavailable" : bytes(status.storage_bytes), storageBusy ? "A database read response was delayed; check Database activity." : "SQLite database and reported storage"), metric("Stored events", count(status.observation_count), "Received protocol evidence"), metric("Collection sessions", count(status.session_count), "Sessions do not establish continuous presence"), metric("Retention", "Indefinite", "History survives pause and removal"));
     const details = node("dl", null, "card detail-list");
     detail(details, "App started", timestamp(status.started_at));
@@ -559,6 +589,9 @@
     $("status-updated").textContent = "Updated " + clock.format(new Date());
   }
 
+  $("health-details").addEventListener("toggle", () => {
+    if ($("health-details").open) void refreshStorageActivity();
+  });
   let storageActivityLoaded = false;
   async function refreshStorageActivity() {
     const container = $("storage-activity");
@@ -790,7 +823,29 @@
     const tableFocused = oldTable && document.activeElement === oldTable;
     const channelRows = Array.isArray(data.channels) ? data.channels : null;
     const cadence = channelRows && channelRows.length ? communityCadenceTable(channelRows) : node("p", channelRows ? "No per-channel cadence has been reported yet." : "Per-channel cadence is not reported by this app version.", "table-note");
-    $("community-status").replaceChildren(summary, cadence);
+    const recoveryPending = ["awaiting_cleanup", "backoff", "restarting", "verifying", "blocked"].includes(data.worker_recovery?.state);
+    if (data.paused && !$("community-options").open && !lastCommunityPaused) $("community-options").open = true;
+    lastCommunityPaused = data.paused;
+    const warning = pauseExplanation || (recoveryPending && recoveryExplanation) ||
+      (!retainedError && data.last_error && label(communityCode(data.last_error)));
+    $("community-alert").hidden = !warning;
+    $("community-alert").textContent = warning || "";
+    const overview = $("community-overview");
+    overview.classList.remove("stale");
+    overview.replaceChildren(
+      node("span", "Latest sample · " + (data.last_received_at_utc ? timestamp(data.last_received_at_utc).textContent : "None yet")),
+      node("span", "Next · " + (data.next_channel || "Not scheduled")),
+      node("span", count(data.selected_channels) + " selected"),
+      node("span", count(data.delayed_channels) + " delayed")
+    );
+    const diagnostics = node("details", null, "fold");
+    diagnostics.open = $("community-status").children[1]?.open === true;
+    diagnostics.append(node("summary", "Browser and collection details"), summary);
+    const refocus = $("community-status").children[1]?.contains(document.activeElement);
+    const tableTop = oldTable?.scrollTop || 0;
+    $("community-status").replaceChildren(cadence, diagnostics);
+    if (refocus) diagnostics.children[0].focus({ preventScroll: true });
+    cadence.scrollTop = tableTop;
     if (channelRows && channelRows.length) { cadence.scrollLeft = tableScroll; if (tableFocused) cadence.focus({ preventScroll: true }); }
     $("community-status").classList.remove("stale");
     $("community-status").setAttribute("aria-busy", "false");
@@ -815,13 +870,30 @@
       const response = await api("/api/community/" + action, { method: action === "settings" ? "PATCH" : "POST", body: submitted || {} });
       if (response.accepted !== true && !(action === "settings" && typeof response.enabled === "boolean" && Number.isInteger(response.target_interval_seconds))) throw new Error("The local app did not acknowledge this Community request. Refresh status to check its state.");
       if (submitted) communityDirty = $("community-enabled").value !== String(submitted.enabled) || Number($("community-interval").value) !== submitted.target_interval_seconds || communityCadence() !== submitted.cadence_mode;
-      message("community-settings-message", action === "login" ? "Sign-in requested in the application-owned Twitch window. Collection remains paused until you explicitly resume." : action === "resume" ? "Resume requested. The current collector state is shown below." : communityDirty ? "Settings saved. Your newer changes are not saved yet." : "Community settings saved. Stored receipts are retained.", communityDirty ? "warning" : "success");
+      message("community-settings-message", action === "login" ? "Sign-in requested in the application-owned Twitch window. Collection remains paused until you explicitly resume." : action === "resume" ? "Resume requested. Check the Community status above." : communityDirty ? "Settings saved. Your newer changes are not saved yet." : "Community settings saved. Stored receipts are retained.", communityDirty ? "warning" : "success");
     } catch (error) { message("community-settings-message", failure(error), "error"); }
     finally {
       communitySaving = false;
       if (communityStatus) renderCommunity(communityStatus, false);
       if (refreshInProgress) communityRefreshRequested = true;
       else refreshStatus();
+    }
+  }
+
+  async function refreshCommunityStatus() {
+    const communityRequestGeneration = communityGeneration;
+    const [response] = await Promise.allSettled([api("/api/community/status")]);
+    if (communityRequestGeneration !== communityGeneration) communityRefreshRequested = true;
+    else if (response.status === "fulfilled") renderCommunity(response.value);
+    else {
+      $("community-alert").hidden = true;
+      $("community-state").textContent = "Status unavailable";
+      $("community-state").className = "badge warning";
+      $("community-status").classList.add("stale");
+      $("community-overview").classList.add("stale");
+      $("community-status").setAttribute("aria-busy", "false");
+      if (!communityStatus) $("community-status").replaceChildren(empty("Community status is unavailable. Refresh status to retry. Stored IRC history remains available."));
+      $("community-save").disabled = !communitySettings || communitySaving || stopping;
     }
   }
 
@@ -832,10 +904,10 @@
     $("refresh-status").setAttribute("aria-disabled", "true");
     $("refresh-status").setAttribute("aria-busy", "true");
     const policyGeneration = settingsGeneration;
-    const communityRequestGeneration = communityGeneration;
+
     // This memory-only response renders independently of slower stored-history reads.
-    void refreshStorageActivity();
-    const results = await Promise.allSettled([api("/api/status"), updateChannels(), api("/api/metadata/status"), api("/api/settings"), api("/api/community/status")]);
+    if ($("health-details").open && !$("section-health").hidden) void refreshStorageActivity();
+    const results = await Promise.allSettled([api("/api/status"), updateChannels(), api("/api/metadata/status"), api("/api/settings"), refreshCommunityStatus()]);
     const errors = [];
     if (results[0].status === "fulfilled") {
       if (stopped) {
@@ -860,6 +932,7 @@
       }
       if (!healthLoaded) $("health-results").replaceChildren(empty("Collection status is unavailable. Use Refresh status to retry."));
       $("health-results").classList.add("stale");
+      $("health-overview").classList.add("stale");
       errors.push("Collection status: " + failure(results[0].reason));
     }
     if (results[1].status === "rejected") {
@@ -875,16 +948,6 @@
         if (!settingsDirty && !settingsSaving) $("collection-mode").value = settings.collection_mode === "live_only" ? "live_only" : "all";
       }
     } else if (!settings) message("settings-message", "Collection policy is unavailable. " + failure(results[3].reason), "error");
-    if (communityRequestGeneration !== communityGeneration) communityRefreshRequested = true;
-    else if (results[4].status === "fulfilled") renderCommunity(results[4].value);
-    else {
-      $("community-state").textContent = "Status unavailable";
-      $("community-state").className = "badge warning";
-      $("community-status").classList.add("stale");
-      $("community-status").setAttribute("aria-busy", "false");
-      if (!communityStatus) $("community-status").replaceChildren(empty("Community status is unavailable. Refresh status to retry. Stored IRC history remains available."));
-      $("community-save").disabled = !communitySettings || communitySaving || stopping;
-    }
     renderChannels();
     $("app-message").hidden = !errors.length || stopping;
     $("app-message").textContent = errors.length ? errors.join(" ") + " Previously loaded data may be stale. Use Refresh status to retry." : "";
@@ -905,15 +968,15 @@
     const previous = $(prefix + "-previous");
     const next = $(prefix + "-next");
     function controls() {
-      pagination.hidden = !state.loaded;
+      pagination.hidden = !state.loaded || (!state.index && state.next === null);
       previous.disabled = state.loading || state.dirty || state.index === 0;
       next.disabled = state.loading || state.dirty || state.next === null;
       $(prefix + "-page").textContent = `Page ${state.index + 1}`;
     }
-    async function load(index, position) {
+    async function load(index, position, replacement = null) {
       if (state.cancelPending) state.cancelPending();
       const generation = ++state.generation;
-      const query = state.query;
+      const query = replacement || state.query;
       state.loading = true;
       result.setAttribute("aria-busy", "true");
       result.classList.toggle("stale", state.loaded);
@@ -923,7 +986,12 @@
       try {
         const data = await fetchPage(query, position);
         if (generation !== state.generation) return;
+        if (replacement && state.dirty) return false;
         const content = renderPage(data, query);
+        if (replacement) {
+          state.query = replacement;
+          state.positions = [position];
+        }
         state.cancelPending = typeof content.cancelPending === "function" ? content.cancelPending : null;
         const candidate = offsetMode ? (data.has_more ? data.next_offset : null) : data[cursorKey];
         state.next = Number.isSafeInteger(candidate) && candidate >= 0 && (position === null || candidate !== position) ? candidate : null;
@@ -932,12 +1000,22 @@
         state.loaded = true;
         result.replaceChildren(content);
         result.classList.toggle("stale", state.dirty);
-        message(prefix + "-message", state.dirty ? "Filters changed. Submit the search to update these results." : "Loaded " + clock.format(new Date()) + ". Results do not update automatically.", state.dirty ? "warning" : "");
+        message(prefix + "-message", state.dirty ? "Filters changed. Submit the search to update these results." : "", state.dirty ? "warning" : "");
         if (typeof content.afterAttach === "function") content.afterAttach();
+        return true;
       } catch (error) {
         if (generation !== state.generation) return;
-        if (!state.loaded) result.replaceChildren(empty("Results unavailable. Retry the search."));
-        message(prefix + "-message", failure(error) + (state.loaded ? " The previous page remains below; it may be stale." : ""), "error");
+        if (replacement && state.loaded && !state.dirty) result.classList.remove("stale");
+        if (!state.loaded) {
+          const retry = button("Retry", () => {
+            if (generation === state.generation && !state.dirty && !state.loading) load(index, position);
+          }, "secondary small");
+          const hint = empty("Results unavailable. ");
+          hint.append(retry);
+          result.replaceChildren(hint);
+        }
+        message(prefix + "-message", failure(error) + (replacement ? " The previous range is still visible." : state.loaded ? " The previous page remains below; it may be stale." : ""), "error");
+        return false;
       } finally {
         if (generation === state.generation) {
           state.loading = false;
@@ -949,6 +1027,10 @@
     previous.addEventListener("click", () => { if (!state.loading && !state.dirty && state.index > 0) load(state.index - 1, state.positions[state.index - 1]); });
     next.addEventListener("click", () => { if (!state.loading && !state.dirty && state.next !== null) load(state.index + 1, state.next); });
     return {
+      replace(query) {
+        if (state.dirty || state.loading) return Promise.resolve(false);
+        return load(0, offsetMode ? 0 : null, { ...query });
+      },
       reset(query) {
         state.query = { ...query };
         state.positions = [offsetMode ? 0 : null];
@@ -1096,14 +1178,26 @@
     return value && Number.isFinite(date.getTime()) ? `${timelineClock.format(date)} (${date.toISOString()})` : "Unknown time";
   }
 
+  const timelineRangeLabel = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
+  const timelinePresets = [7, 14, 28, 30, 56, 90];
+
   async function fetchTimeline(query, before) {
-    if (query.from && query.to && Date.parse(query.to) - Date.parse(query.from) > 31 * 86400000) throw new Error("The account timeline supports a maximum of 31 days. Narrow the From / Until range and search again.");
-    const data = await api(url("/api/timeline", { account: query.account, channel: query.channel, broadcast_id: query.broadcast_id, from: query.from, to: query.to, limit: 25, before }));
+    // Without an account the server can only put Community samples on the axis.
+    if (!query.account) query.source = "community";
+    const request = (from, range) => api(url("/api/timeline", { account: query.account, channel: query.channel, broadcast_id: query.broadcast_id, from, to: query.to, range, limit: 25, before }));
+    const allHistory = query.range === "all";
+    let data = await request(query.from, query.range);
+    if (allHistory && query.timelineMinimumFrom && Date.parse(data.effective_range?.from) > Date.parse(query.timelineMinimumFrom)) {
+      // The earliest retained receipt can be newer than the existing axis.
+      data = await request(query.timelineMinimumFrom);
+    }
     const range = data.effective_range;
     if (!range || !Number.isFinite(Date.parse(range.from)) || !Number.isFinite(Date.parse(range.to)) || Date.parse(range.to) < Date.parse(range.from)) throw new Error("The local app returned an invalid timeline period.");
     if (query.timelineRangeFixed && (Date.parse(query.from) !== Date.parse(range.from) || Date.parse(query.to) !== Date.parse(range.to))) throw new Error("The timeline period changed unexpectedly. Search again to refresh its axis.");
     // Keep the same axis on every page, including when the first query used default bounds.
     query.from = range.from; query.to = range.to;
+    delete query.range;
+    if (allHistory) query.timelineAllHistory = true;
     query.timelineRangeFixed = true;
     query.timelineBefore = before;
     data.community_receipts = [];
@@ -1112,7 +1206,9 @@
       try {
         const community = await fetchCommunityReceipts({ ...query, limit: 100 }, null);
         data.community_receipts = rows(community, "rows");
-        data.community_next = Number.isSafeInteger(community.next_before_member_id) && community.next_before_member_id > 0 ? community.next_before_member_id : null;
+        const cursor = community.next_before_member_id;
+        if (cursor != null && (!Number.isSafeInteger(cursor) || cursor <= 0)) throw new Error("The local app returned an invalid Community receipt cursor.");
+        data.community_next = cursor ?? null;
       } catch (error) { data.community_error = failure(error); }
     }
     if (query.source === "community") { data.has_more = false; data.next_before = null; }
@@ -1182,6 +1278,18 @@
     return `${channel}: ${modelClasses[point.classification]} at evaluated point ${timelineText(point.evaluated_at)}; exact evaluation UTC ${point.evaluated_at}. ${probability}. Model-based, not empirically calibrated. Color represents this point only, not the whole display cell or broadcast.${point.unknown_reason ? " Reason: " + label(point.unknown_reason) + "." : ""}`;
   }
 
+  function timelineDetails(summary, open, render) {
+    const details = node("details", null, "timeline-details");
+    details.append(node("summary", summary));
+    function renderOpened() {
+      if (details.open && details.children.length === 1) details.append(render());
+    }
+    details.open = open;
+    renderOpened();
+    details.addEventListener("toggle", renderOpened);
+    return details;
+  }
+
   function timelinePage(data, query, prefix) {
     const intervals = query.source === "community" ? [] : rows(data, "intervals");
     const communityReceipts = data.community_receipts || [];
@@ -1191,44 +1299,35 @@
     const hasSavedViewport = savedViewport && savedViewport.from >= loadedStart && savedViewport.to <= loadedEnd && savedViewport.to > savedViewport.from;
     let start = hasSavedViewport ? savedViewport.from : loadedStart, end = hasSavedViewport ? savedViewport.to : loadedEnd;
     const result = node("div");
-    const period = node("p", null, "timeline-period");
-    period.id = prefix + "-summary";
-    period.append(node("strong", `${data.account || query.account || query.channel || "Broadcast channel"} · query period (local): `), node("span", `${timelineText(data.effective_range.from)} inclusive — ${timelineText(data.effective_range.to)} exclusive`));
-    result.append(period);
-    if (data.broadcast) result.append(node("p", `Broadcast metadata window: ${timelineText(data.broadcast.started_at)} — ${timelineText(data.broadcast.last_live_at)}. This identifies the reported broadcast window, not account attendance.`, "table-note"));
-    result.append(node("p", "Dots show actual first / last positive receipt endpoints for each segment, not every received event. Patterned spans are uncertain inferences. Unknown background establishes neither presence nor absence. No confidence percentage is calibrated.", "table-note"));
-    if (query.source !== "irc") result.append(node("p", "Community ticks show individual returned account receipts at their local receipt time. Server freshness is unknown. No interval, arrival, departure, or viewing time is inferred from them.", "table-note"));
-    result.append(node("p", "The query period is not a frozen snapshot: stored evidence can change between page requests.", "table-note"));
-    if (query.source !== "community" && (data.has_more || query.timelineBefore != null)) result.append(node("p", "Partial evidence page: additional evidence is on other pages and is not drawn here. The query period stays fixed. Zoom uses only this loaded page. Unmarked areas remain unknown; they are not evidence of absence.", "timeline-warning"));
     if (end <= start) {
-      result.append(empty("No overlapping timeline period is available for these bounds and broadcast metadata. Account presence remains unknown."));
+      const reason = data.broadcast
+        ? "No overlapping timeline period is available for these bounds and broadcast metadata."
+        : "No retained collection receipts are available within these bounds.";
+      result.append(empty(reason + " Account presence remains unknown."));
       return result;
     }
     const legend = node("ul", null, "timeline-legend");
-    for (const [key, text] of [["positive", "Actual positive endpoint receipt"], ["inferred", "Uncertain inference"], ["departure", "PART receipt · departure unverified"], ["unknown", "Unknown / unloaded evidence"]].filter(([key]) => query.source !== "community" || key === "unknown")) {
-      const item = node("li");
+    const keys = [["positive", "IRC receipt", "Stored first or last positive chat receipt in an IRC segment"], ["inferred", "Uncertain inference"], ["departure", "PART receipt", "Actual PART receipt. Departure time and subsequent absence are unverified."], ["unknown", "Unknown / unloaded evidence"]].filter(([key]) => query.source !== "community" || key === "unknown");
+    if (query.source !== "irc") keys.push(["community", "Community receipt", "Individual Community receipt at its local receipt time. Server freshness is unknown."]);
+    if (data.broadcast) keys.push(["window", "Broadcast metadata window", `${timelineText(data.broadcast.started_at)} — ${timelineText(data.broadcast.last_live_at)}`]);
+    for (const [key, text, tip] of keys) {
+      const item = node("li"); if (tip) item.title = tip;
       const swatch = node("span", null, "timeline-key " + key); swatch.setAttribute("aria-hidden", "true");
       item.append(swatch, node("span", text)); legend.append(item);
     }
-    if (query.source !== "irc") {
-      const item = node("li"); item.append(node("span", null, "timeline-key community"), node("span", "Individual Community receipt · server freshness unknown")); legend.append(item);
-    }
-    if (data.broadcast) {
-      const item = node("li"); const swatch = node("span", null, "timeline-key window"); swatch.setAttribute("aria-hidden", "true");
-      item.append(swatch, node("span", "Broadcast metadata window (clipped)")); legend.append(item);
-    }
-    result.append(legend);
-    const channelNames = [...new Set([...intervals, ...communityReceipts].map((item) => String(item.channel || "Unknown channel")))].sort((a, b) => a.localeCompare(b));
     const explicitModelChannel = query.broadcast_id ? data.broadcast && data.broadcast.channel || query.channel : query.channel;
-    if (explicitModelChannel && !channelNames.includes(explicitModelChannel)) { channelNames.push(explicitModelChannel); channelNames.sort((a, b) => a.localeCompare(b)); }
-    if (!channelNames.length) channelNames.push(data.channel || query.channel || "No recorded channel");
-    const modelEligible = Boolean(query.account) && query.source !== "irc";
-    if (query.modelEnabled === undefined) query.modelEnabled = modelEligible;
-    query.modelParameters = modelParameters(query.modelParameters);
-    const modelVisible = () => modelEligible && query.modelEnabled;
-    const rowSpacing = () => modelVisible() ? 98 : 58;
-    let modelGeneration = 0, modelController = null, modelRunning = false, modelLayer = null, modelLayerDraw = null, modelPause = "";
-    let modelStatus = null, modelRows = null, modelLegend = null, modelDisclosure = null, modelStatusIdentity = "";
+    function loadedChannels() {
+      const names = new Set([...intervals, ...communityReceipts].map((item) => String(item.channel || "Unknown channel")));
+      if (explicitModelChannel) names.add(explicitModelChannel);
+      if (!names.size) names.add(data.channel || query.channel || "No recorded channel");
+      return [...names].sort((a, b) => a.localeCompare(b));
+    }
+    let channelNames = loadedChannels();
+    const modelRangeSupported = loadedEnd - loadedStart <= modelRangeLimit;
+    const modelEligible = Boolean(query.account) && query.source !== "irc" && modelRangeSupported;
+    const modelVisible = () => modelEligible && query.modelEnabled === true;
+    let modelGeneration = 0, modelController = null, modelRunning = false, modelLayerDraw = null, modelPause = "";
+    let modelStatus = null, modelRows = null, modelDisclosure = null, modelStatusIdentity = "";
     const modelFieldsByKey = new Map();
     const modelStatusRows = new Map();
     function modelCache() {
@@ -1242,7 +1341,7 @@
       return cache;
     }
     function currentModel(generation) {
-      return generation === modelGeneration && modelVisible() && !query.modelDirty && !document.hidden && !$("section-" + (prefix === "timeline" ? "history" : "broadcasts")).hidden && $(prefix + "-results").contains(result) && !$(prefix + "-results").classList.contains("stale");
+      return generation === modelGeneration && modelVisible() && !query.modelDirty && !document.hidden && !$(prefix + "-panel").hidden && !$("section-" + (prefix === "timeline" ? "history" : "broadcasts")).hidden && $(prefix + "-results").contains(result) && !$(prefix + "-results").classList.contains("stale");
     }
     function cancelModel(reason = "Estimate loading paused. Recalculate explicitly to continue.") {
       modelGeneration += 1;
@@ -1251,14 +1350,14 @@
       updateModelStatus();
     }
     function updateModelStatus() {
-      if (!modelStatus) return;
+      if (!modelStatus || !modelVisible()) return;
       const cache = discoverModelChannels();
       if (modelStatusIdentity !== cache.identity) { modelStatusRows.clear(); modelRows.replaceChildren(); modelStatusIdentity = cache.identity; }
       const visible = channelNames.filter((channel) => cache.channels.includes(channel));
       const omitted = channelNames.filter((channel) => /^[a-z0-9_]{1,25}$/.test(channel) && !cache.channels.includes(channel));
-      modelLegend.hidden = !modelVisible(); modelDisclosure.hidden = !modelVisible() || query.modelDirty;
-      modelStatus.textContent = !query.modelEnabled ? "Community model estimates are hidden. Raw evidence is unchanged." : query.modelDirty ? "Assumptions changed. Apply them before using model estimates; the model lane is unknown meanwhile." : modelRunning ? "Loading complete channel histories sequentially for model analysis… Raw receipt pages are not model inputs." : modelPause || "Model processing is separate from observed receipts. Complete means processing completed, not confidence or calibrated support.";
-      if (query.modelEnabled && !query.modelDirty) {
+      modelDisclosure.hidden = query.modelDirty;
+      modelStatus.textContent = query.modelDirty ? "Assumptions changed. Apply them before using model estimates; the model lane is unknown meanwhile." : modelRunning ? "Loading complete channel histories sequentially for model analysis… Raw receipt pages are not model inputs." : modelPause || "Model processing is separate from observed receipts. Complete means processing completed, not confidence or calibrated support.";
+      if (!query.modelDirty) {
         const outcomes = new Map();
         for (const channel of visible) { const entry = cache.results.get(channel); if (entry) { const status = entry.error ? "unavailable" : entry.data.status; outcomes.set(status, (outcomes.get(status) || 0) + 1); } }
         for (const [status, total] of outcomes) modelStatus.textContent += ` ${count(total)} channel(s): ${status === "unavailable" ? "model unavailable; raw evidence remains usable" : modelStatuses[status]}.`;
@@ -1292,7 +1391,7 @@
       }
     }
     async function loadModels() {
-      if (!modelEligible || modelRunning) return;
+      if (!modelVisible() || modelRunning) return;
       const generation = modelGeneration;
       if (!currentModel(generation)) { updateModelStatus(); return; }
       const cache = discoverModelChannels();
@@ -1316,63 +1415,100 @@
         }
       } finally { if (generation === modelGeneration) { modelRunning = false; updateModelStatus(); } }
     }
-    if (query.source !== "irc") {
-      const section = node("section", null, "community-model-controls"); section.setAttribute("aria-label", "Community model estimates");
-      const toggleLabel = node("label", null, "model-toggle");
-      const toggle = node("input"); toggle.type = "checkbox"; toggle.id = prefix + "-model-enabled"; toggle.checked = modelVisible(); toggle.disabled = !modelEligible;
-      toggleLabel.append(toggle, node("span", "Show Community model estimates")); section.append(toggleLabel);
-      if (!modelEligible) section.append(node("p", "Enter an exact account login to request Community model estimates. Channel-only receipts cannot support account inference.", "help"));
-      else {
-        section.append(node("h4", "Model estimates — uncalibrated"), node("p", "Model-based, not empirically calibrated. The 99% threshold is pointwise at each evaluated midpoint and must hold across all tested sensitivity scenarios. It is not certainty for a whole display cell, interval, path or broadcast. Modeled absence is conditional, never observed absence.", "model-disclaimer"));
-        const assumptions = node("details"); assumptions.open = query.modelAssumptionsOpen === true;
-        assumptions.append(node("summary", "Assumptions and model version · community_presence_v1"));
-        assumptions.addEventListener("toggle", () => { query.modelAssumptionsOpen = assumptions.open; });
-        const form = node("form", null, "model-assumptions-form"); form.setAttribute("aria-label", "Model assumptions");
-        for (const [key, title, fallback, min, max, help] of modelFields) {
-          const field = node("div", null, "field"); const label = node("label", title); const input = node("input");
-          input.id = prefix + "-model-" + key; input.type = "number"; input.min = min; input.max = max; input.step = "any"; input.required = true;
-          input.value = String(query.modelDraft && query.modelDraft[key] !== undefined ? query.modelDraft[key] : query.modelParameters[key] ?? fallback);
-          label.htmlFor = input.id;
-          const hint = node("p", `${help} Allowed ${min}–${max}; fractional values are accepted.`, "help"); hint.id = input.id + "-help"; input.setAttribute("aria-describedby", hint.id);
-          input.addEventListener("input", () => { query.modelDraft = Object.fromEntries([...modelFieldsByKey].map(([name, control]) => [name, control.value])); query.modelDirty = true; cancelHover(); cancelModel("Assumptions changed."); apply.disabled = false; if (modelLayerDraw) modelLayerDraw(); });
-          modelFieldsByKey.set(key, input); field.append(label, input, hint); form.append(field);
-        }
-        const apply = button("Apply assumptions", () => {}); apply.type = "submit"; apply.id = prefix + "-model-apply"; apply.disabled = !query.modelDirty;
-        form.addEventListener("submit", (event) => {
-          event.preventDefault();
-          if ($(prefix + "-results").classList.contains("stale")) { modelStatus.textContent = "Search filters changed. Submit the search before recalculating."; return; }
-          try { const parameters = modelParameters(Object.fromEntries([...modelFieldsByKey].map(([key, input]) => [key, input.value]))); cancelHover(); cancelModel(); query.modelParameters = parameters; query.modelDraft = { ...parameters }; query.modelDirty = false; apply.disabled = true; modelPause = ""; modelCache(); updateModelStatus(); if (modelLayerDraw) modelLayerDraw(); loadModels(); }
-          catch (error) { modelStatus.textContent = failure(error); }
-        });
-        form.append(apply); assumptions.append(form, node("p", "These are declared assumptions, not learned rates. Actual detection, freshness, population coverage and calibration remain unknown. Historical smoothing uses observations through the inference cutoff, including later observations to estimate earlier points. The six-hour context is bounded; no temporal extrapolation is claimed. The displayed sensitivity range is not a confidence interval.", "help"));
-        section.append(assumptions);
-        const retry = button("Recalculate model", () => { if ($(prefix + "-results").classList.contains("stale") || query.modelDirty) return; cancelHover(); cancelModel(); const cache = modelCache(); for (const channel of channelNames) cache.results.delete(channel); modelPause = ""; updateModelStatus(); if (modelLayerDraw) modelLayerDraw(); loadModels(); }); retry.id = prefix + "-model-recalculate";
-        modelStatus = node("p", null, "model-status"); modelStatus.id = prefix + "-model-status"; modelStatus.setAttribute("role", "status"); modelStatus.setAttribute("aria-live", "polite");
-        modelLegend = node("ul", null, "timeline-legend model-legend");
-        for (const [key, title] of Object.entries(modelClasses)) { const item = node("li"); const swatch = node("span", null, "timeline-key model-key " + key); swatch.setAttribute("aria-hidden", "true"); item.append(swatch, node("span", title)); modelLegend.append(item); }
-        modelDisclosure = node("details", null, "model-processing-details"); modelDisclosure.append(node("summary", "Per-channel processing, exclusions and model scope")); modelRows = node("div"); modelDisclosure.append(modelRows);
-        section.append(retry, modelStatus, modelLegend, modelDisclosure);
-        toggle.addEventListener("change", () => { query.modelEnabled = toggle.checked; cancelModel(); modelPause = ""; height = 95 + channelNames.length * rowSpacing(); renderViewport(); updateModelStatus(); if (query.modelEnabled) loadModels(); });
+    const modelSection = query.source !== "irc" ? node("details", null, "community-model-controls") : null;
+    if (modelSection) {
+      modelSection.id = prefix + "-model-enabled";
+      modelSection.append(node("summary", "Community model estimates"));
+      if (!modelEligible) {
+        const reason = !query.account
+          ? "Enter an exact account login to request Community model estimates."
+          : "Community model estimates are available for queries of 31 days or less. Load a shorter range to calculate them.";
+        modelSection.append(node("p", reason, "help"));
       }
-      result.append(section);
+      else {
+        modelSection.open = modelVisible();
+        if (modelSection.open) mountModelControls();
+        modelSection.addEventListener("toggle", () => {
+          if (modelSection.open === modelVisible()) return;
+          query.modelEnabled = modelSection.open;
+          if (modelSection.open) { mountModelControls(); modelPause = ""; }
+          else cancelModel();
+          renderViewport(); updateModelStatus();
+          if (modelSection.open) loadModels();
+        });
+      }
     }
-    let height = 95 + channelNames.length * rowSpacing();
+    function mountModelControls() {
+      if (modelStatus) return;
+      query.modelParameters = modelParameters(query.modelParameters);
+      modelSection.append(node("p", "Model-based, not empirically calibrated. The 99% threshold is pointwise at each evaluated midpoint and must hold across all tested sensitivity scenarios. It is not certainty for a whole display cell, interval, path or broadcast. Modeled absence is conditional, never observed absence.", "model-disclaimer"));
+      const assumptions = node("details"); assumptions.open = query.modelAssumptionsOpen === true;
+      assumptions.append(node("summary", "Assumptions and model version · community_presence_v1"));
+      assumptions.addEventListener("toggle", () => { query.modelAssumptionsOpen = assumptions.open; });
+      const form = node("form", null, "model-assumptions-form"); form.setAttribute("aria-label", "Model assumptions");
+      for (const [key, title, fallback, min, max, help] of modelFields) {
+        const field = node("div", null, "field"); const label = node("label", title); const input = node("input");
+        input.id = prefix + "-model-" + key; input.type = "number"; input.min = min; input.max = max; input.step = "any"; input.required = true;
+        input.value = String(query.modelDraft && query.modelDraft[key] !== undefined ? query.modelDraft[key] : query.modelParameters[key] ?? fallback);
+        label.htmlFor = input.id;
+        const hint = node("p", `${help} Allowed ${min}–${max}; fractional values are accepted.`, "help"); hint.id = input.id + "-help"; input.setAttribute("aria-describedby", hint.id);
+        input.addEventListener("input", () => { query.modelDraft = Object.fromEntries([...modelFieldsByKey].map(([name, control]) => [name, control.value])); query.modelDirty = true; cancelHover(); cancelModel("Assumptions changed."); apply.disabled = false; if (modelLayerDraw) modelLayerDraw(); });
+        modelFieldsByKey.set(key, input); field.append(label, input, hint); form.append(field);
+      }
+      const apply = button("Apply assumptions", () => {}); apply.type = "submit"; apply.id = prefix + "-model-apply"; apply.disabled = !query.modelDirty;
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if ($(prefix + "-results").classList.contains("stale")) { modelStatus.textContent = "Search filters changed. Submit the search before recalculating."; return; }
+        try { const parameters = modelParameters(Object.fromEntries([...modelFieldsByKey].map(([key, input]) => [key, input.value]))); cancelHover(); cancelModel(); query.modelParameters = parameters; query.modelDraft = { ...parameters }; query.modelDirty = false; apply.disabled = true; modelPause = ""; modelCache(); updateModelStatus(); if (modelLayerDraw) modelLayerDraw(); loadModels(); }
+        catch (error) { modelStatus.textContent = failure(error); }
+      });
+      form.append(apply); assumptions.append(form, node("p", "These are declared assumptions, not learned rates. Actual detection, freshness, population coverage and calibration remain unknown. Historical smoothing uses observations through the inference cutoff, including later observations to estimate earlier points. The six-hour context is bounded; no temporal extrapolation is claimed. The displayed sensitivity range is not a confidence interval.", "help"));
+      modelSection.append(assumptions);
+      const retry = button("Recalculate model", () => { if ($(prefix + "-results").classList.contains("stale") || query.modelDirty) return; cancelHover(); cancelModel(); const cache = modelCache(); for (const channel of channelNames) cache.results.delete(channel); modelPause = ""; updateModelStatus(); if (modelLayerDraw) modelLayerDraw(); loadModels(); }); retry.id = prefix + "-model-recalculate";
+      modelStatus = node("p", null, "model-status"); modelStatus.id = prefix + "-model-status"; modelStatus.setAttribute("role", "status"); modelStatus.setAttribute("aria-live", "polite");
+      const modelLegend = node("ul", null, "timeline-legend model-legend");
+      for (const [key, title] of Object.entries(modelClasses)) { const item = node("li"); const swatch = node("span", null, "timeline-key model-key " + key); swatch.setAttribute("aria-hidden", "true"); item.append(swatch, node("span", title)); modelLegend.append(item); }
+      modelDisclosure = node("details", null, "model-processing-details"); modelDisclosure.append(node("summary", "Per-channel processing, exclusions and model scope")); modelRows = node("div"); modelDisclosure.append(modelRows);
+      modelSection.append(retry, modelStatus, modelLegend, modelDisclosure);
+    }
     const minimumSpan = Math.min(1000, loadedEnd - loadedStart);
+    const toolbar = node("div", null, "timeline-toolbar");
     const controls = node("div", null, "timeline-zoom-controls");
     controls.setAttribute("role", "group"); controls.setAttribute("aria-label", "Timeline zoom");
-    const zoomIn = button("Zoom in", () => resizeViewport((end - start) / 2));
-    const zoomOut = button("Zoom out", () => resizeViewport((end - start) * 2));
-    const reset = button("Reset zoom", () => setViewport(loadedStart, loadedEnd));
-    controls.append(zoomIn, zoomOut, reset);
-    const viewport = node("p", null, "timeline-period timeline-viewport");
+    const canWiden = prefix === "timeline" && !query.timelineAllHistory;
+    let widening = false;
+    const zoomIn = button("+", () => resizeViewport((end - start) / 2), "secondary small timeline-zoom-step");
+    const zoomOut = button("−", async () => {
+      if (start !== loadedStart || end !== loadedEnd) { resizeViewport((end - start) * 2); return; }
+      if (!canWiden || widening || $(prefix + "-results").classList.contains("stale")) return;
+      const restoreFocus = document.activeElement === zoomOut;
+      widening = true; zoomOut.disabled = true;
+      try { await widenHistoryTimeline(query, loadedStart, loadedEnd, restoreFocus); }
+      finally {
+        widening = false; zoomOut.disabled = false;
+        if (restoreFocus && $(prefix + "-results").contains(result) && !document.hidden && !$("section-history").hidden) zoomOut.focus({ preventScroll: true });
+      }
+    }, "secondary small timeline-zoom-step");
+    const reset = button("Reset", () => setViewport(loadedStart, loadedEnd));
+    zoomIn.title = "Zoom in"; zoomIn.setAttribute("aria-label", "Zoom in");
+    zoomOut.setAttribute("aria-label", "Zoom out");
+    reset.title = "Reset zoom"; reset.setAttribute("aria-label", "Reset zoom");
+    controls.append(zoomOut, zoomIn, reset);
+    const viewport = node("span", null, "timeline-viewport");
     viewport.id = prefix + "-viewport"; viewport.setAttribute("role", "status"); viewport.setAttribute("aria-live", "polite");
-    result.append(controls, viewport, node("p", "Drag horizontally between two positions inside the plot with a mouse to zoom. Zoom controls also work with a keyboard. Zoom uses only the current evidence page and keeps the viewport when paging. A new search resets zoom. Scroll horizontally to reach the rest of the chart on a narrow screen.", "table-note"));
+    toolbar.append(controls, viewport);
+    const loadVisible = prefix === "timeline" ? button("Load visible range", () => loadVisibleHistoryRange(start, end)) : null;
+    if (loadVisible) toolbar.append(loadVisible);
+    const display = node("div");
+    const exactEvidence = node("div");
+    result.append(toolbar, display, legend);
     const receiptStatus = node("p", null, "table-note community-timeline-status");
     const moreReceipts = button("Load more Community ticks", loadMoreCommunity);
     let receiptLoading = false, receiptGeneration = 0;
     function updateReceiptStatus() {
-      receiptStatus.textContent = data.community_error ? `Community timeline receipts unavailable: ${data.community_error} Community evidence is incomplete; unmarked periods remain unknown.` : `${count(communityReceipts.length)} Community receipt ticks loaded for the exact displayed query period.${data.community_next !== null ? " More receipts are retained; this chart is incomplete until further pages are loaded." : " All returned pages for this query are loaded."}`;
-      receiptStatus.className = data.community_error || data.community_next !== null ? "timeline-warning community-timeline-status" : "table-note community-timeline-status";
+      receiptStatus.textContent = data.community_error ? `Community timeline receipts unavailable: ${data.community_error} Community evidence is incomplete.` : data.community_next === null ? "" : "Additional Community receipts are available.";
+      receiptStatus.hidden = data.community_next === null && !data.community_error;
+      receiptStatus.className = data.community_error ? "timeline-warning community-timeline-status" : "table-note community-timeline-status";
       moreReceipts.hidden = data.community_next === null && !data.community_error;
       moreReceipts.disabled = receiptLoading;
       moreReceipts.textContent = data.community_error ? "Retry Community ticks" : "Load more Community ticks";
@@ -1390,27 +1526,28 @@
         if (candidate != null && (!Number.isSafeInteger(candidate) || candidate <= 0 || candidate === before)) throw new Error("The local app returned an invalid Community receipt cursor.");
         data.community_next = candidate == null ? null : candidate;
         data.community_error = null;
-        channelNames.splice(0, channelNames.length, ...[...new Set([...intervals, ...communityReceipts].map((item) => String(item.channel || "Unknown channel")))].sort((a, b) => a.localeCompare(b)));
-        if (!channelNames.length) channelNames.push(data.channel || query.channel || "No recorded channel");
-        height = 95 + channelNames.length * rowSpacing();
+        channelNames = loadedChannels();
         renderViewport(); updateModelStatus(); loadModels();
       } catch (error) { if (generation === receiptGeneration) data.community_error = failure(error); }
       finally { if (generation === receiptGeneration) { receiptLoading = false; updateReceiptStatus(); } }
     }
-    if (query.source !== "irc") { result.append(receiptStatus, moreReceipts); updateReceiptStatus(); }
     const hover = node("p", null, "timeline-hover");
     hover.id = prefix + "-hover"; hover.tabIndex = 0;
     hover.setAttribute("role", "status"); hover.setAttribute("aria-live", "polite");
     hover.setAttribute("aria-label", "Stored broadcast metadata; scroll for full details");
     result.append(hover);
-    const hoverPrompt = "Hover or focus an IRC positive receipt, a Community receipt tick, an uncertain IRC span, or a model evaluation point to inspect stored broadcast title metadata. Metadata does not establish account viewing.";
+    if (query.source !== "community" && (data.has_more || query.timelineBefore != null)) result.append(node("p", "Partial evidence page. Additional IRC evidence is available on other pages.", "table-note timeline-evidence-note"));
+    if (query.source !== "irc") { result.append(receiptStatus, moreReceipts); updateReceiptStatus(); }
+    if (modelSection) result.append(modelSection);
+    result.append(exactEvidence);
+    const hoverPrompt = "Hover or focus a mark to see evidence and the stored broadcast title.";
     let hoverTimer = null, hoverController = null, hoverGeneration = 0, hoverKey = null, cancelDrag = null, hoverComplete = false;
     function cancelHover(keepResult = false) {
       hoverGeneration += 1; hoverKey = null;
       if (hoverTimer !== null) clearTimeout(hoverTimer);
       if (hoverController) hoverController.abort();
       hoverTimer = null; hoverController = null;
-      if (!keepResult || !hoverComplete) { hover.textContent = hoverPrompt; hover.scrollTop = 0; hoverComplete = false; }
+      if (!keepResult || !hoverComplete) { hover.textContent = hoverPrompt; hover.classList.remove("has-selection"); hover.scrollTop = 0; hoverComplete = false; }
     }
     function cancelPending() {
       cancelHover(); if (cancelDrag) cancelDrag();
@@ -1421,7 +1558,7 @@
     }
     result.cancelPending = cancelPending;
     function currentHover(generation) {
-      return generation === hoverGeneration && !document.hidden && !$("section-" + (prefix === "timeline" ? "history" : "broadcasts")).hidden && $(prefix + "-results").contains(result) && !$(prefix + "-results").classList.contains("stale");
+      return generation === hoverGeneration && !document.hidden && !$(prefix + "-panel").hidden && !$("section-" + (prefix === "timeline" ? "history" : "broadcasts")).hidden && $(prefix + "-results").contains(result) && !$(prefix + "-results").classList.contains("stale");
     }
     function scheduleHover(channel, at, evidence, modelPoint = false) {
       if (!Number.isFinite(at)) return;
@@ -1435,6 +1572,7 @@
         hoverTimer = null;
         if (!currentHover(generation)) { cancelHover(); return; }
         const selectedText = `${channel} · selected time: ${timelineText(selectedAt)}. ${evidence}. `;
+        hover.classList.add("has-selection");
         hover.textContent = selectedText + "Loading stored broadcast metadata…";
         const controller = new AbortController(); hoverController = controller;
         try {
@@ -1457,8 +1595,7 @@
         }
       }, 180);
     }
-    const display = node("div"); result.append(display);
-    let previousScroll = 0, detailsOpen = false, communityDetailsOpen = false, intervalDetails = null, receiptDetails = null;
+    let previousScroll = { left: 0, top: 0 }, intervalDetails = null, receiptDetails = null;
     function setViewport(from, to) {
       start = Math.max(loadedStart, Math.round(from)); end = Math.min(loadedEnd, Math.round(to));
       query.timelineViewport = { from: start, to: end };
@@ -1472,53 +1609,67 @@
     function renderViewport() {
       cancelHover();
       if (cancelDrag) cancelDrag();
-      viewport.textContent = `Visible viewport (local): ${timelineText(new Date(start).toISOString())} inclusive — ${timelineText(new Date(end).toISOString())} exclusive. ${modelVisible() ? "Raw evidence page plus separately computed model evaluations." : "Current loaded evidence page only."}`;
+      const startDate = new Date(start), endDate = new Date(end);
+      const zoomed = start !== loadedStart || end !== loadedEnd;
+      viewport.textContent = timelineRangeLabel.formatRange(startDate, endDate);
+      viewport.title = `Local time. ${startDate.toISOString()} inclusive to ${endDate.toISOString()} exclusive.`;
+      viewport.setAttribute("aria-label", `Visible range in local time: ${timelineText(startDate.toISOString())} inclusive to ${timelineText(endDate.toISOString())} exclusive.`);
       zoomIn.disabled = end - start <= minimumSpan;
-      zoomOut.disabled = reset.disabled = start === loadedStart && end === loadedEnd;
+      zoomOut.disabled = widening || !zoomed && !canWiden;
+      zoomOut.title = !zoomed && canWiden ? "Load a wider timeline range" : "Zoom out";
+      reset.disabled = !zoomed;
+      if (loadVisible) loadVisible.hidden = !zoomed;
       const priorScroll = display.children[0];
-      if (priorScroll) previousScroll = priorScroll.scrollLeft;
-      if (intervalDetails) detailsOpen = intervalDetails.open;
-      if (receiptDetails) communityDetailsOpen = receiptDetails.open;
-      intervalDetails = null; receiptDetails = null;
+      if (priorScroll) previousScroll = { left: priorScroll.scrollLeft, top: priorScroll.scrollTop };
       display.replaceChildren();
+      const showModel = modelVisible();
+      const plotTop = 52, rawHeight = 26, modelGap = 5, modelHeight = 18, rowGap = 8;
+      const rowHeight = rawHeight + (showModel ? modelGap + modelHeight : 0);
+      const rowSpacing = rowHeight + rowGap;
+      const plotBottom = plotTop + (channelNames.length - 1) * rowSpacing + rowHeight;
+      const height = plotBottom + 12;
+      const channelRows = new Map(channelNames.map((channel, index) => [channel, plotTop + index * rowSpacing]));
       const graphic = svgElement("svg", { id: prefix + "-chart", viewBox: `0 0 1000 ${height}`, width: 1000, height, role: "img", "aria-labelledby": prefix + "-chart-title " + prefix + "-chart-description" });
-      graphic.append(svgElement("title", { id: prefix + "-chart-title" }, `Chat evidence for ${data.account || query.account || query.channel}, grouped by channel on a shared time axis`), svgElement("desc", { id: prefix + "-chart-description" }, `Visible viewport ${timelineText(new Date(start).toISOString())} inclusive to ${timelineText(new Date(end).toISOString())} exclusive. Community ticks mark individual local receipts. ${modelVisible() ? "Separate model lanes show uncalibrated midpoint evaluations, not guaranteed intervals; Left/Right and Home/End inspect model points. " : ""}Actual IRC receipt endpoint dots and PART diamonds are separate from patterned uncertain inference. Unmarked and unloaded evidence is unknown. Exact times and evidence basis follow in tables.`));
+      graphic.append(svgElement("title", { id: prefix + "-chart-title" }, `Chat evidence for ${data.account || query.account || query.channel}, grouped by channel on a shared time axis`), svgElement("desc", { id: prefix + "-chart-description" }, `Visible range in local time ${timelineText(startDate.toISOString())} inclusive to ${timelineText(endDate.toISOString())} exclusive. ${query.source !== "irc" ? "Community ticks mark individual local receipts with unknown server freshness. " : ""}${showModel ? "Separate model lanes show uncalibrated midpoint evaluations. Use Left/Right and Home/End to inspect model points. " : ""}${query.source !== "community" ? "Dots show the first and last positive receipts in each IRC segment. Diamonds show PART receipts. Patterned spans show uncertain inferences. " : ""}Unmarked and unloaded evidence is unknown. Drag across the plot to zoom. Exact times and evidence basis follow in tables.`));
       const defs = svgElement("defs");
       const pattern = svgElement("pattern", { id: prefix + "-hatch", width: 7, height: 7, patternUnits: "userSpaceOnUse" });
       pattern.append(svgElement("path", { d: "M-2 2L2 -2M0 7L7 0M5 9L9 5", class: "timeline-hatch" })); defs.append(pattern); graphic.append(defs);
-      for (const [classification, path] of [["estimated_present", "M0 2H8M0 6H8"], ["estimated_absent", "M0 0L8 8M8 0L0 8"], ["uncertain", "M1 1h2v2H1zM5 5h2v2H5z"], ["unknown", "M0 4H3M5 4H8"]]) {
+      if (showModel) for (const [classification, path] of [["estimated_present", "M0 2H8M0 6H8"], ["estimated_absent", "M0 0L8 8M8 0L0 8"], ["uncertain", "M1 1h2v2H1zM5 5h2v2H5z"], ["unknown", "M0 4H3M5 4H8"]]) {
         const hatch = svgElement("pattern", { id: prefix + "-model-" + classification, width: 8, height: 8, patternUnits: "userSpaceOnUse" });
         hatch.append(svgElement("rect", { width: 8, height: 8, class: "model-pattern-background " + classification }), svgElement("path", { d: path, class: "model-pattern " + classification })); defs.append(hatch);
       }
       const x = (at) => 180 + 790 * (at - start) / (end - start);
+      const axisDate = startDate.getFullYear() === endDate.getFullYear() ? timelineDay : timelineYearDay;
+      const axis = svgElement("g", { class: "timeline-pinned-axis", "pointer-events": "none", "aria-hidden": "true" });
+      axis.append(svgElement("rect", { width: 1000, height: 40, fill: "var(--panel)" }));
       for (let tick = 0; tick <= 4; tick += 1) {
         const at = start + (end - start) * tick / 4;
         const position = x(at);
         const anchor = tick === 0 ? "start" : tick === 4 ? "end" : "middle";
-        graphic.append(svgElement("line", { x1: position, y1: 47, x2: position, y2: height - 20, class: "chart-axis" }), svgElement("text", { x: position, y: 18, "text-anchor": anchor, class: "timeline-axis-label" }, timelineDay.format(new Date(at))), svgElement("text", { x: position, y: 35, "text-anchor": anchor, class: "timeline-axis-label" }, timelineTime.format(new Date(at))));
+        graphic.append(svgElement("line", { x1: position, y1: 42, x2: position, y2: plotBottom, class: "chart-axis" }));
+        axis.append(svgElement("text", { x: position, y: 17, "text-anchor": anchor, class: "timeline-axis-label" }, axisDate.format(new Date(at))), svgElement("text", { x: position, y: 32, "text-anchor": anchor, class: "timeline-axis-label" }, timelineTime.format(new Date(at))));
       }
-      for (const [index, channel] of channelNames.entries()) {
-        const y = 62 + index * rowSpacing();
+      for (const [channel, y] of channelRows) {
         const channelLabel = channel.length > 16 ? channel.slice(0, 15) + "…" : channel;
         const channelAttributes = { x: 12, y: y + 17, class: "timeline-channel" };
         // Leave a 12px gutter before the plot, even for wide valid login glyphs.
         if (channel.length > 12) { channelAttributes.textLength = 156; channelAttributes.lengthAdjust = "spacingAndGlyphs"; }
         const channelText = svgElement("text", channelAttributes, channelLabel);
         channelText.append(svgElement("title", {}, channel));
-        graphic.append(channelText, svgElement("rect", { x: 180, y, width: 790, height: 32, class: "timeline-unknown" }));
-        if (data.broadcast) graphic.append(svgElement("rect", { x: 180, y: y - 3, width: 790, height: 38, class: "timeline-window" }));
+        graphic.append(channelText, svgElement("rect", { x: 180, y, width: 790, height: rawHeight, class: "timeline-unknown" }));
+        if (data.broadcast) graphic.append(svgElement("rect", { x: 180, y: y - 2, width: 790, height: rawHeight + 4, class: "timeline-window" }));
       }
       for (const item of intervals) {
-        const y = 78 + channelNames.indexOf(String(item.channel || "Unknown channel")) * rowSpacing();
+        const y = channelRows.get(String(item.channel || "Unknown channel")) + rawHeight / 2;
         const inferenceFrom = Date.parse(item.inference_from), inferenceTo = Date.parse(item.inference_to);
         if (item.kind === "visit" && item.supported_visit === true && !item.out_of_order && Number.isFinite(inferenceFrom) && Number.isFinite(inferenceTo)) {
           const left = Math.max(start, inferenceFrom), right = Math.min(end, inferenceTo);
           if (right > left) {
-            const attributes = { x: x(left), y: y - 9, width: x(right) - x(left), height: 18, class: "timeline-inference" };
-            const span = svgElement("rect", attributes);
+            const geometry = { x: x(left), y: y - 7, width: x(right) - x(left), height: 14 };
+            const span = svgElement("rect", { ...geometry, class: "timeline-inference" });
             span.append(svgElement("title", {}, `${item.channel}: uncertain inference ${timelineText(new Date(left).toISOString())} — ${timelineText(new Date(right).toISOString())}; ${label(item.inference_end_basis)}. Continuous presence is unknown.`));
             bindHover(span, item.channel, null, "Uncertain chat inference; continuous presence is unknown", left + Math.floor((right - left) / 2));
-            graphic.append(span, svgElement("rect", { x: x(left), y: y - 9, width: x(right) - x(left), height: 18, fill: `url(#${prefix}-hatch)`, "aria-hidden": "true", "pointer-events": "none" }));
+            graphic.append(span, svgElement("rect", { ...geometry, fill: `url(#${prefix}-hatch)`, "aria-hidden": "true", "pointer-events": "none" }));
           }
         }
         const seen = new Set();
@@ -1536,26 +1687,26 @@
       for (const receipt of communityReceipts) {
         const at = Date.parse(receipt.received_at_utc);
         if (!Number.isFinite(at) || at < start || at >= end) continue;
-        const y = 78 + channelNames.indexOf(String(receipt.channel || "Unknown channel")) * rowSpacing();
-        const tick = svgElement("rect", { x: x(at) - 1.8, y: y - 12, width: 3.6, height: 24, class: "timeline-community" });
+        const y = channelRows.get(String(receipt.channel || "Unknown channel"));
+        const tick = svgElement("rect", { x: x(at) - 1.8, y: y + 3, width: 3.6, height: rawHeight - 6, class: "timeline-community" });
         tick.append(svgElement("title", {}, communityReceiptText(receipt)));
         bindHover(tick, receipt.channel, at, communityReceiptText(receipt), at);
         graphic.append(tick);
       }
-      modelLayer = svgElement("g", { class: "timeline-model-layer" });
+      const modelLayer = showModel ? svgElement("g", { class: "timeline-model-layer" }) : null;
       const modelGroups = new Map();
-      if (modelVisible()) for (const channel of channelNames) {
+      if (showModel) for (const channel of channelNames) {
         const group = svgElement("g", { "data-channel": channel }); modelGroups.set(channel, group); modelLayer.append(group);
       }
-      graphic.append(modelLayer);
-      modelLayerDraw = () => {
+      if (modelLayer) graphic.append(modelLayer);
+      modelLayerDraw = showModel ? () => {
         const cache = discoverModelChannels();
         for (const [channel, group] of modelGroups) {
           const entry = query.modelDirty ? null : cache.results.get(channel);
           if (group.modelDrawn && group.modelEntry === entry && group.modelDirty === query.modelDirty) continue;
           group.modelDrawn = true; group.modelEntry = entry; group.modelDirty = query.modelDirty;
-          const y = 104 + channelNames.indexOf(channel) * rowSpacing();
-          group.replaceChildren(svgElement("text", { x: 12, y: y + 17, class: "timeline-model-caption" }, "Model points"), svgElement("rect", { x: 180, y, width: 790, height: 24, class: "timeline-model-unknown", "aria-hidden": "true" }), svgElement("rect", { x: 180, y, width: 790, height: 24, fill: `url(#${prefix}-model-unknown)`, "aria-hidden": "true", "pointer-events": "none" }));
+          const y = channelRows.get(channel) + rawHeight + modelGap;
+          group.replaceChildren(svgElement("text", { x: 12, y: y + 13, class: "timeline-model-caption" }, "Model points"), svgElement("rect", { x: 180, y, width: 790, height: modelHeight, class: "timeline-model-unknown", "aria-hidden": "true" }), svgElement("rect", { x: 180, y, width: 790, height: modelHeight, fill: `url(#${prefix}-model-unknown)`, "aria-hidden": "true", "pointer-events": "none" }));
           const model = entry && entry.data;
           if (!model || !model.complete || model.status !== "ok") continue;
           const points = [];
@@ -1568,13 +1719,13 @@
             if (!paths.has(classification)) paths.set(classification, []);
             // Separate closed subpaths retain every cell edge, including unknown gaps.
             const leftX = x(left), rightX = x(right);
-            paths.get(classification).push(`M${leftX},${y}H${rightX}V${y + 24}H${leftX}Z`);
+            paths.get(classification).push(`M${leftX},${y}H${rightX}V${y + modelHeight}H${leftX}Z`);
           }
           for (const [classification, subpaths] of paths) group.append(svgElement("path", { d: subpaths.join(""), fill: `url(#${prefix}-model-${classification})`, class: "timeline-model-cell " + classification, "aria-hidden": "true", "pointer-events": "none" }));
           if (!points.length) continue;
           let selected = 0;
-          const cursor = svgElement("line", { y1: y + 3, y2: y + 21, class: "timeline-model-midpoint", "pointer-events": "none", "aria-hidden": "true", visibility: "hidden" });
-          const inspector = svgElement("rect", { x: 180, y, width: 790, height: 24, class: "timeline-model-inspector", tabindex: 0, "aria-describedby": hover.id });
+          const cursor = svgElement("line", { y1: y + 3, y2: y + modelHeight - 3, class: "timeline-model-midpoint", "pointer-events": "none", "aria-hidden": "true", visibility: "hidden" });
+          const inspector = svgElement("rect", { x: 180, y, width: 790, height: modelHeight, class: "timeline-model-inspector", tabindex: 0, "aria-describedby": hover.id });
           function inspectPoint(index, lookup = true) {
             selected = Math.max(0, Math.min(points.length - 1, index));
             const { cell, at } = points[selected], evidence = modelPointText(channel, cell);
@@ -1603,41 +1754,51 @@
           inspectPoint(0, false);
           group.append(cursor, inspector);
         }
-      };
-      modelLayerDraw();
+      } : null;
+      if (modelLayerDraw) modelLayerDraw();
       const scroll = node("div", null, "timeline-scroll");
-      scroll.tabIndex = 0; scroll.setAttribute("role", "region"); scroll.setAttribute("aria-label", "Scrollable account evidence timeline; exact values are in the following evidence table"); scroll.append(graphic); display.append(scroll); scroll.scrollLeft = previousScroll;
-      if (!intervals.length && !communityReceipts.length) display.append(node("p", modelVisible() ? "No matching raw evidence is loaded in this period. Raw source evidence remains unknown; separate model estimates can use complete earlier context under declared assumptions." : "No matching evidence is loaded in this period. The entire visible period remains unknown; this does not establish absence.", "table-note"));
-      const details = node("details", null, "timeline-details");
-      details.append(node("summary", `Exact times and evidence basis (${count(intervals.length)} segments on this page)`));
-      details.append(table(["Channel / session", "Evidence quality", "Actual positive endpoint receipts", "Uncertain inference shown", "Actual PART receipts / boundary"], intervals, (item) => {
-        const row = node("tr");
-        const identity = node("div", item.channel); identity.append(node("span", `Session ${item.session_id} · ${item.kind === "departure" ? "PART only" : "Segment " + item.id}`, "secondary-line"));
-        const quality = node("div", item.kind === "departure" ? "Departure receipt only" : item.supported_visit && !item.out_of_order ? "Supported segment · continuity uncertain" : "Ambiguous observation only · no inference");
-        quality.append(node("span", `Start: ${label(item.start_basis)}. End: ${label(item.end_basis)}${item.end_reason ? " (" + label(item.end_reason) + ")" : ""}.`, "secondary-line"));
-        if (item.out_of_order) quality.append(node("span", "Out-of-order evidence; no inference drawn.", "secondary-line"));
-        if (item.session_end_uncertain) quality.append(node("span", "Collection session end is uncertain.", "secondary-line"));
-        const endpoints = node("div");
-        if (item.first_observed_at) { endpoints.append(node("span", "First endpoint: "), exactTime(item.first_observed_at)); }
-        if (item.last_observed_at && item.last_observed_at !== item.first_observed_at) endpoints.append(node("span", "Last endpoint: ", "secondary-line"), exactTime(item.last_observed_at));
-        if (!item.first_observed_at) endpoints.append(node("span", "No positive receipt endpoint"));
-        endpoints.append(node("span", "Only actual markers inside the visible period are drawn; endpoints can be outside it.", "secondary-line"));
-        const inference = node("div");
-        const left = Math.max(start, Date.parse(item.inference_from)), right = Math.min(end, Date.parse(item.inference_to));
-        if (item.kind === "visit" && item.supported_visit === true && !item.out_of_order && Number.isFinite(left) && Number.isFinite(right) && right > left) inference.append(exactTime(new Date(left).toISOString()), node("span", "Until (exclusive): ", "secondary-line"), exactTime(new Date(right).toISOString()), node("span", `Basis: earlier positive receipt; end: ${label(item.inference_end_basis)}. Patterned interval is uncertain.`, "secondary-line"));
-        else inference.append(node("span", "None · unknown between receipts"));
-        const boundary = node("div");
-        const parts = (Array.isArray(item.markers) ? item.markers : []).filter((marker) => marker.kind === "part");
-        for (const part of parts) boundary.append(node("span", "PART received: "), exactTime(part.at), node("span", `Basis: ${label(part.basis)}; event ${part.observation_id}. Departure time is unverified.`, "secondary-line"));
-        if (item.boundary_at) boundary.append(node("span", `Boundary (${label(item.boundary_basis)}): `, "secondary-line"), exactTime(item.boundary_at));
-        if (!parts.length && !item.boundary_at) boundary.append(node("span", "No recorded boundary"));
-        row.append(cell(identity), cell(quality), cell(endpoints), cell(inference), cell(boundary)); return row;
-      }, "Equivalent timeline evidence · exact local receipt times and UTC · IRC observations only · unknown is not absence"));
-      details.open = detailsOpen; if (query.source !== "community") { display.append(details); intervalDetails = details; }
-      if (communityReceipts.length) { const receipts = node("details", null, "timeline-details"); receipts.append(node("summary", `Exact Community receipt times and source (${count(communityReceipts.length)} loaded)`), communityReceiptTable({ rows: communityReceipts })); receipts.open = communityDetailsOpen; display.append(receipts); receiptDetails = receipts; }
-      const plotTop = 62, plotBottom = 62 + (channelNames.length - 1) * rowSpacing() + (modelVisible() ? 72 : 32);
+      scroll.tabIndex = 0; scroll.setAttribute("role", "region"); scroll.setAttribute("aria-label", "Scrollable chat evidence timeline"); scroll.append(graphic); display.append(scroll);
+      scroll.scrollLeft = previousScroll.left; scroll.scrollTop = previousScroll.top;
+      function pinAxis() {
+        const verticalScale = graphic.getScreenCTM()?.d;
+        if (verticalScale > 0) axis.setAttribute("transform", `translate(0 ${scroll.scrollTop / verticalScale || 0})`);
+      }
+      scroll.addEventListener("scroll", pinAxis, { passive: true });
+      pinAxis();
+      if (!intervals.length && !communityReceipts.length) display.append(node("p", "No matching raw evidence. The entire visible period remains unknown.", "table-note"));
+      exactEvidence.replaceChildren();
+      if (query.source !== "community") {
+        intervalDetails = timelineDetails(`IRC evidence (${count(intervals.length)} segments)`, intervalDetails?.open === true, () => table(["Channel / session", "Evidence quality", "Actual positive endpoint receipts", "Uncertain inference shown", "Actual PART receipts / boundary"], intervals, (item) => {
+          const row = node("tr");
+          const identity = node("div", item.channel); identity.append(node("span", `Session ${item.session_id} · ${item.kind === "departure" ? "PART only" : "Segment " + item.id}`, "secondary-line"));
+          const quality = node("div", item.kind === "departure" ? "Departure receipt only" : item.supported_visit && !item.out_of_order ? "Supported segment · continuity uncertain" : "Ambiguous observation only · no inference");
+          quality.append(node("span", `Start: ${label(item.start_basis)}. End: ${label(item.end_basis)}${item.end_reason ? " (" + label(item.end_reason) + ")" : ""}.`, "secondary-line"));
+          if (item.out_of_order) quality.append(node("span", "Out-of-order evidence; no inference drawn.", "secondary-line"));
+          if (item.session_end_uncertain) quality.append(node("span", "Collection session end is uncertain.", "secondary-line"));
+          const endpoints = node("div");
+          if (item.first_observed_at) { endpoints.append(node("span", "First endpoint: "), exactTime(item.first_observed_at)); }
+          if (item.last_observed_at && item.last_observed_at !== item.first_observed_at) endpoints.append(node("span", "Last endpoint: ", "secondary-line"), exactTime(item.last_observed_at));
+          if (!item.first_observed_at) endpoints.append(node("span", "No positive receipt endpoint"));
+          endpoints.append(node("span", "Only actual markers inside the visible period are drawn; endpoints can be outside it.", "secondary-line"));
+          const inference = node("div");
+          const left = Math.max(start, Date.parse(item.inference_from)), right = Math.min(end, Date.parse(item.inference_to));
+          if (item.kind === "visit" && item.supported_visit === true && !item.out_of_order && Number.isFinite(left) && Number.isFinite(right) && right > left) inference.append(exactTime(new Date(left).toISOString()), node("span", "Until (exclusive): ", "secondary-line"), exactTime(new Date(right).toISOString()), node("span", `Basis: earlier positive receipt; end: ${label(item.inference_end_basis)}. Patterned interval is uncertain.`, "secondary-line"));
+          else inference.append(node("span", "None · unknown between receipts"));
+          const boundary = node("div");
+          const parts = (Array.isArray(item.markers) ? item.markers : []).filter((marker) => marker.kind === "part");
+          for (const part of parts) boundary.append(node("span", "PART received: "), exactTime(part.at), node("span", `Basis: ${label(part.basis)}; event ${part.observation_id}. Departure time is unverified.`, "secondary-line"));
+          if (item.boundary_at) boundary.append(node("span", `Boundary (${label(item.boundary_basis)}): `, "secondary-line"), exactTime(item.boundary_at));
+          if (!parts.length && !item.boundary_at) boundary.append(node("span", "No recorded boundary"));
+          row.append(cell(identity), cell(quality), cell(endpoints), cell(inference), cell(boundary)); return row;
+        }, "Timeline evidence · exact local receipt times and UTC · IRC observations only · unknown is not absence"));
+        exactEvidence.append(intervalDetails);
+      }
+      if (communityReceipts.length) {
+        receiptDetails = timelineDetails(`Community evidence (${count(communityReceipts.length)} receipts)`, receiptDetails?.open === true, () => communityReceiptTable({ rows: communityReceipts }));
+        exactEvidence.append(receiptDetails);
+      }
       const selection = svgElement("rect", { x: 180, y: plotTop, width: 0, height: plotBottom - plotTop, class: "timeline-selection", visibility: "hidden", "aria-hidden": "true" });
-      graphic.append(selection);
+      graphic.append(selection, axis);
       let drag = null;
       function plotPosition(event) {
         if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
@@ -1703,12 +1864,109 @@
     }
     renderViewport();
     updateModelStatus();
-    result.afterAttach = loadModels;
+    result.afterAttach = () => {
+      if (query.focusTimelineZoomOut) {
+        delete query.focusTimelineZoomOut;
+        if (zoomOut.disabled) viewport.tabIndex = -1;
+        if (!document.hidden && !$("section-history").hidden && !$(prefix + "-panel").hidden && !$(prefix + "-results").classList.contains("stale")) (zoomOut.disabled ? viewport : zoomOut).focus({ preventScroll: true });
+      }
+      loadModels();
+    };
     return result;
   }
 
-  const timelineView = pagedView("timeline", fetchTimeline, (data, query) => timelinePage(data, query, "timeline"));
+  let historyTimelineDates = null;
+  const timelineView = pagedView("timeline", fetchTimeline, (data, query) => {
+    const page = timelinePage(data, query, "timeline");
+    const previousDates = historyTimelineDates || searchQuery;
+    const untouchedCustomDates = timelineRange.value === "custom" && previousDates
+      && timelineDateMatches("timeline-custom-from", previousDates.from)
+      && timelineDateMatches("timeline-custom-to", previousDates.to);
+    const zoomSelection = query.timelineZoomSelection;
+    delete query.timelineZoomSelection;
+    if (zoomSelection && timelineRange.value === zoomSelection.previous
+        && (timelineRange.value !== "custom" || untouchedCustomDates)) {
+      timelineRange.value = zoomSelection.current;
+      $("timeline-custom-dates").hidden = zoomSelection.current !== "custom";
+      if (zoomSelection.current === "custom") showTimelineCustomDates(data.effective_range);
+    } else if (untouchedCustomDates) {
+      showTimelineCustomDates(data.effective_range);
+    }
+    historyTimelineDates = data.effective_range;
+    return page;
+  });
   const broadcastTimelineView = pagedView("broadcast-timeline", fetchTimeline, (data, query) => timelinePage(data, query, "broadcast-timeline"));
+  const timelineRange = $("timeline-range");
+  const timelineRangeControls = $("timeline-range-controls");
+
+  function timelineDateValue(utc) {
+    return utc ? new Date(utc).toISOString().slice(0, -1) : "";
+  }
+
+  function timelineDateMatches(id, utc) {
+    const value = $(id).value;
+    return utc ? Date.parse(value + "Z") === Date.parse(utc) : !value;
+  }
+
+  function showTimelineCustomDates({ from, to }) {
+    $("timeline-custom-from").value = timelineDateValue(from);
+    $("timeline-custom-to").value = timelineDateValue(to);
+    $("timeline-custom-dates").hidden = false;
+  }
+
+  function loadVisibleHistoryRange(start, end) {
+    if (timelineRangeControls.disabled || $("timeline-results").classList.contains("stale")) return;
+    const dates = { from: new Date(start).toISOString(), to: new Date(end).toISOString() };
+    timelineRange.value = "custom";
+    showTimelineCustomDates(dates);
+    $("timeline-custom-from").focus({ preventScroll: true });
+    message("timeline-range-message", "");
+    return timelineView.reset({ ...searchQuery, ...dates });
+  }
+
+  function widenHistoryTimeline(query, start, end, restoreFocus) {
+    if (timelineRangeControls.disabled) return;
+    const span = Math.max(timelinePresets[0] * millisecondsPerDay, 2 * (end - start));
+    const days = span / millisecondsPerDay;
+    const allHistory = days > timelinePresets.at(-1);
+    const current = allHistory ? "all" : timelinePresets.includes(days) ? String(days) : "custom";
+    const dates = allHistory ? { from: "", range: "all", timelineMinimumFrom: query.from }
+      : { from: new Date(end - span).toISOString() };
+    message("timeline-range-message", "");
+    return timelineView.replace({
+      ...searchQuery, ...dates, to: query.to, timelineZoomSelection: { previous: timelineRange.value, current },
+      focusTimelineZoomOut: restoreFocus, modelEnabled: query.modelEnabled, modelParameters: query.modelParameters,
+      modelDraft: query.modelDraft, modelDirty: query.modelDirty, modelAssumptionsOpen: query.modelAssumptionsOpen,
+    });
+  }
+
+  timelineRange.addEventListener("change", () => {
+    if (timelineRangeControls.disabled) return;
+    const selected = timelineRange.value;
+    message("timeline-range-message", "");
+    if (selected === "custom") {
+      showTimelineCustomDates(historyTimelineDates || searchQuery);
+      return;
+    }
+    $("timeline-custom-dates").hidden = true;
+    if (selected === "all") return timelineView.reset({ ...searchQuery, range: "all", from: "" });
+    if (!selected) return timelineView.reset(searchQuery);
+    const to = searchQuery.to || new Date().toISOString();
+    const from = new Date(Date.parse(to) - Number(selected) * millisecondsPerDay).toISOString();
+    return timelineView.reset({ ...searchQuery, from, to });
+  });
+
+  $("timeline-range-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (timelineRangeControls.disabled || timelineRange.value !== "custom") return;
+    try {
+      const from = dateInput("timeline-custom-from", { required: true, utc: true });
+      const to = dateInput("timeline-custom-to", { required: true, utc: true });
+      if (Date.parse(to) <= Date.parse(from)) throw new Error("The end time must be later than the start time.");
+      message("timeline-range-message", "");
+      return timelineView.reset({ ...searchQuery, from, to });
+    } catch (error) { message("timeline-range-message", failure(error), "error"); }
+  });
 
   function timelinePrompt(view, prefix, text) {
     view.clear();
@@ -1803,33 +2061,127 @@
     return result;
   });
 
+  // Keep the submitted query and its pages intact while switching views.
+  function resultViews(prefix, names) {
+    let loaders = {};
+    let dirty = false;
+    function select(name) {
+      if (dirty || !loaders[name]) return;
+      const chart = prefix === "history" ? "timeline" : "broadcast-timeline";
+      if (chart !== name && !$(chart + "-panel").hidden && activeTimelineCancel) activeTimelineCancel();
+      for (const key of names) {
+        $(key + "-panel").hidden = key !== name;
+        $(prefix + "-show-" + key).setAttribute("aria-pressed", String(key === name));
+      }
+      const load = loaders[name];
+      loaders[name] = () => {};
+      load();
+    }
+    for (const key of names) $(prefix + "-show-" + key).addEventListener("click", () => select(key));
+    return {
+      reset(views, selected) {
+        dirty = false;
+        loaders = views;
+        $(prefix + "-views").hidden = names.filter(key => views[key]).length < 2;
+        for (const key of names) {
+          const control = $(prefix + "-show-" + key);
+          control.hidden = !views[key];
+          control.disabled = false;
+        }
+        select(selected);
+      },
+      markStale() {
+        dirty = true;
+        for (const key of names) $(prefix + "-show-" + key).disabled = true;
+      },
+    };
+  }
+
+  const historyViews = resultViews("history", ["timeline", "relationships", "community", "visits", "events", "context"]);
+  const broadcastViews = resultViews("broadcast", ["broadcast-timeline", "broadcast-accounts", "broadcast-community", "broadcast-visits", "broadcast-events"]);
+
+  function setFilters(prefix, expanded) {
+    $(prefix + "-filters").hidden = !expanded;
+    $(prefix + "-filters-button").setAttribute("aria-expanded", String(expanded));
+    const active = $(prefix + "-from").value || $(prefix + "-to").value ||
+      evidenceSource(prefix + "-source") !== "all" || (prefix === "search" && $("search-limit").value !== "50");
+    $(prefix + "-filter-label").textContent = active ? "Filters •" : "Filters";
+  }
+
+  for (const prefix of ["search", "broadcasts"]) {
+    $(prefix + "-filters-button").addEventListener("click", () => setFilters(prefix, $(prefix + "-filters").hidden));
+    $(prefix + "-clear").addEventListener("click", () => {
+      $(prefix + "-from").value = "";
+      $(prefix + "-to").value = "";
+      $(prefix + "-source").value = "all";
+      if (prefix === "search") { $("search-limit").value = "50"; markHistoryFiltersStale(); }
+      else markBroadcastFiltersStale();
+      setFilters(prefix, true);
+    });
+  }
+
+  function lazyChannelSection(id, view) {
+    const fold = $(id);
+    let pending = null;
+    fold.addEventListener("toggle", () => {
+      if (!fold.open || !pending || $("history-broadcasts").disabled) return;
+      view.reset(pending);
+      pending = null;
+    });
+    return query => { fold.open = false; pending = query; view.clear(); };
+  }
+  const prepareSessions = lazyChannelSection("sessions-fold", sessionsView);
+  const prepareReports = lazyChannelSection("metadata-fold", metadataHistoryView);
+
   function startSearch(event) {
     if (event) event.preventDefault();
     dismissLoginSuggestions("history");
     try {
       const account = login($("search-account").value, true);
       const channel = login($("search-channel").value, true);
-      if (!account && !channel) throw new Error("Enter an account or channel login to search history.");
+      if (!account && !channel) throw new Error("Enter a viewer login, a channel login, or both.");
       searchQuery = { account, channel, limit: Number($("search-limit").value), source: evidenceSource("search-source"), ...timeRange("search") };
       $("search-account").value = account;
       $("search-channel").value = channel;
-      $("relationships-section").hidden = false;
+      $("history-start").hidden = true;
+      $("history-title").classList.add("sr-only");
+      $("default-dates").textContent = searchQuery.from || searchQuery.to ? "Search dates" : "Last 7 days";
+      $("history-broadcasts").hidden = false;
+      $("history-broadcasts").disabled = false;
+      $("open-channel-broadcasts").disabled = false;
+      setFilters("search", false);
+      message("search-message", "");
       const { source, ...ircQuery } = searchQuery;
-      $("irc-history").hidden = source === "community";
-      $("community-history").hidden = source === "irc";
-      if (source !== "community") { eventsView.reset(ircQuery); relationshipsView.reset(ircQuery); visitsView.reset(ircQuery); }
-      else { eventsView.clear(); relationshipsView.clear(); visitsView.clear(); }
-      if (source !== "irc") communityView.reset(searchQuery); else communityView.clear();
-      if (account || channel && source !== "irc") timelineView.reset(searchQuery);
-      else timelinePrompt(timelineView, "timeline", "Enter an exact account login to show its timeline. A channel filter is optional.");
-      presenceView.clear();
-      $("channel-context").hidden = !channel || source === "community";
-      if (channel && source !== "community") {
-        $("sessions-channel").textContent = `${channel} · sessions cover the channel, regardless of the account filter.`;
-        sessionsView.reset(ircQuery);
-        metadataHistoryView.reset(ircQuery);
-      } else { sessionsView.clear(); metadataHistoryView.clear(); }
+      const irc = source !== "community", community = source !== "irc";
+      $("irc-history").hidden = !irc;
+      $("community-history").hidden = !community;
+      $("relationships-section").hidden = !irc;
+      $("history-show-relationships").textContent = account ? "IRC channels" : "IRC accounts";
+      $("timeline-title").textContent = account ? "@" + account + (channel ? " in #" + channel : "") : "#" + channel;
+      const showTimeline = Boolean(account || channel && community);
+      $("timeline-range-form").hidden = !showTimeline;
+      timelineRangeControls.disabled = !showTimeline;
+      timelineRange.value = "";
+      $("timeline-custom-dates").hidden = true;
+      historyTimelineDates = null;
+      message("timeline-range-message", "");
+      for (const view of [eventsView, relationshipsView, visitsView, communityView, presenceView]) view.clear();
+      if (showTimeline) timelineView.clear();
+      $("history-show-timeline").textContent = account ? "Timeline" : "Community timeline";
+      if (!showTimeline) timelinePrompt(timelineView, "timeline", "Enter an exact account login to show its timeline. A channel filter is optional.");
+      $("channel-context").hidden = !channel || !irc;
+      $("sessions-channel").textContent = channel ? "All sessions for #" + channel : "";
+      prepareReports(channel && irc ? ircQuery : null);
+      prepareSessions(channel && irc ? ircQuery : null);
       renderMetadata();
+      historyViews.reset({
+        timeline: showTimeline && (() => timelineView.reset(searchQuery)),
+        relationships: irc && (() => relationshipsView.reset(ircQuery)),
+        visits: irc && (() => visitsView.reset(ircQuery)),
+        events: irc && (() => eventsView.reset(ircQuery)),
+        community: community && (() => communityView.reset(searchQuery)),
+        context: channel && irc && (() => {}),
+      }, account || !irc ? "timeline" : "relationships");
     } catch (error) { message("search-message", failure(error), "error"); }
   }
 
@@ -1872,24 +2224,44 @@
     return wrapper;
   }, true);
 
-  function openBroadcast(item, query) {
-    if (!Number.isSafeInteger(item.id) || item.id < 1) return;
+  let broadcastOpener = null;
+  function openBroadcast(item, query, opener) {
+    if (!Number.isSafeInteger(item.id) || item.id < 1 || $("broadcasts-results").classList.contains("stale")) return;
+    broadcastOpener = opener;
     $("broadcast-evidence").hidden = false;
     $("broadcast-evidence-title").textContent = `${item.channel} · ${item.title || "Untitled broadcast"}`;
-    $("broadcast-evidence-scope").textContent = "Loading chat evidence for this reported broadcast…";
-    $("broadcast-community").hidden = query.source === "irc";
-    $("broadcast-irc-evidence").hidden = query.source === "community";
-    if (query.source !== "community") {
-      broadcastEventsView.reset({ id: item.id, account: query.account, from: query.from, to: query.to });
-      broadcastAccountsView.reset({ id: item.id, account: query.account, from: query.from, to: query.to, source: query.source });
-      broadcastVisitsView.reset({ broadcast_id: item.id, account: query.account, from: query.from, to: query.to, limit: 50 });
-    } else { broadcastEventsView.clear(); broadcastAccountsView.clear(); broadcastVisitsView.clear(); }
-    if (query.source !== "irc") broadcastCommunityView.reset({ broadcast_id: item.id, account: query.account, channel: item.channel, from: query.from, to: query.to, limit: 100 });
-    else broadcastCommunityView.clear();
-    if (query.account || query.source !== "irc") broadcastTimelineView.reset({ broadcast_id: item.id, account: query.account, channel: item.channel, from: query.from, to: query.to, source: query.source });
-    else timelinePrompt(broadcastTimelineView, "broadcast-timeline", "Search broadcasts with an exact account login, then open a summary to show its timeline.");
+    $("broadcast-list").hidden = true;
+    $("broadcast-evidence-scope").textContent = "Chat records during the confirmed broadcast window. Viewing time is unknown.";
+    const irc = query.source !== "community", community = query.source !== "irc";
+    $("broadcast-community").hidden = !community;
+    $("broadcast-irc-evidence").hidden = !irc;
+    for (const view of [broadcastEventsView, broadcastAccountsView, broadcastVisitsView, broadcastCommunityView]) view.clear();
+    const range = { account: query.account, from: query.from, to: query.to };
+    const scope = { ...range, broadcast_id: item.id, channel: item.channel };
+    const chart = query.account || community;
+    if (chart) broadcastTimelineView.clear();
+    $("broadcast-show-broadcast-timeline").textContent = query.account ? "Timeline" : "Community timeline";
+    if (!chart) timelinePrompt(broadcastTimelineView, "broadcast-timeline", "Search broadcasts with an exact account login, then open a summary to show its timeline.");
+    broadcastViews.reset({
+      "broadcast-timeline": chart && (() => broadcastTimelineView.reset({ ...scope, source: query.account ? query.source : "community" })),
+      "broadcast-accounts": irc && (() => broadcastAccountsView.reset({ id: item.id, ...range, source: query.source })),
+      "broadcast-community": community && (() => broadcastCommunityView.reset({ ...scope, limit: 100 })),
+      "broadcast-visits": irc && (() => broadcastVisitsView.reset({ broadcast_id: item.id, ...range, limit: 50 })),
+      "broadcast-events": irc && (() => broadcastEventsView.reset({ id: item.id, ...range })),
+    }, query.account || !irc ? "broadcast-timeline" : "broadcast-accounts");
+    $("back-broadcasts").focus({ preventScroll: true });
     $("broadcast-evidence").scrollIntoView({ behavior: "auto", block: "start" });
   }
+
+  $("back-broadcasts").addEventListener("click", () => {
+    $("broadcast-evidence").hidden = true;
+    $("broadcast-list").hidden = false;
+    broadcastTimelineView.clear();
+    const target = broadcastOpener && $("broadcasts-results").contains(broadcastOpener) ? broadcastOpener : $("broadcasts-submit");
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest" });
+    broadcastOpener = null;
+  });
 
   const broadcastsView = pagedView("broadcasts", (query, before) => api(url("/api/broadcasts", { ...query, before })), (data, query) => {
     const broadcasts = rows(data, "broadcasts");
@@ -1900,7 +2272,7 @@
       const row = node("tr");
       const identity = node("div");
       identity.append(historyLink(item.channel, "", item.channel), node("p", item.title || "Untitled broadcast"), node("span", [item.game_name, item.language].filter(Boolean).join(" · ") || "Category not recorded", "secondary-line"));
-      const evidence = button("View summary / visits / events", () => openBroadcast(item, query));
+      const evidence = button("View summary / visits / events", () => openBroadcast(item, query, evidence));
       row.append(cell(identity), cell(timestamp(item.started_at), "time"), cell(timestamp(item.last_live_at), "time"), cell(timestamp(item.offline_observed_at), "time"), cell(evidence));
       return row;
     }, `${count(broadcasts.length)} reported broadcasts on this page · missing not-live reports do not prove a broadcast is still live`));
@@ -1920,6 +2292,9 @@
       broadcastVisitsView.clear();
       broadcastTimelineView.clear();
       broadcastCommunityView.clear();
+      broadcastOpener = null;
+      $("broadcast-list").hidden = false;
+      setFilters("broadcasts", false);
       broadcastsView.reset(broadcastQuery);
     } catch (error) { message("broadcasts-message", failure(error), "error"); }
   }
@@ -1954,7 +2329,8 @@
     event.preventDefault();
     try {
       if (!searchQuery || !searchQuery.channel) throw new Error("Search a channel before inspecting a time.");
-      presenceView.reset({ channel: searchQuery.channel, account: searchQuery.account, at: localTime("presence-at", true), limit: searchQuery.limit });
+      if ($("history-broadcasts").disabled) throw new Error("Run the updated search before inspecting a time.");
+      presenceView.reset({ channel: searchQuery.channel, account: searchQuery.account, at: dateInput("presence-at", { required: true }), limit: searchQuery.limit });
     } catch (error) { message("presence-message", failure(error), "error"); }
   });
   $("presence-at").addEventListener("input", () => presenceView.markStale());
@@ -1995,24 +2371,32 @@
   $("broadcasts-form").addEventListener("submit", startBroadcastSearch);
   $("refresh-status").addEventListener("click", () => refreshStatus(true));
   function markHistoryFiltersStale() {
+    historyViews.markStale();
+    $("history-broadcasts").disabled = true;
+    $("open-channel-broadcasts").disabled = true;
+    if (searchQuery) message("search-message", "Filters changed. Search again to apply your changes.", "warning");
+    timelineRangeControls.disabled = true;
     eventsView.markStale(); relationshipsView.markStale(); sessionsView.markStale(); visitsView.markStale(); metadataHistoryView.markStale(); presenceView.markStale(); timelineView.markStale(); communityView.markStale();
   }
   function markBroadcastFiltersStale() {
+    broadcastViews.markStale();
     broadcastsView.markStale(); broadcastEventsView.markStale(); broadcastAccountsView.markStale(); broadcastVisitsView.markStale(); broadcastTimelineView.markStale(); broadcastCommunityView.markStale();
   }
   for (const id of ["search-account", "search-channel", "search-source", "search-limit", "search-from", "search-to"]) $(id).addEventListener("input", markHistoryFiltersStale);
   for (const id of ["broadcasts-account", "broadcasts-channel", "broadcasts-source", "broadcasts-from", "broadcasts-to"]) $(id).addEventListener("input", markBroadcastFiltersStale);
   for (const [id, kind] of [["search-account", "account"], ["search-channel", "channel"]]) attachLoginSuggestions(id, kind, "history", markHistoryFiltersStale);
   for (const [id, kind] of [["broadcasts-account", "account"], ["broadcasts-channel", "channel"]]) attachLoginSuggestions(id, kind, "broadcasts", markBroadcastFiltersStale);
-  $("open-channel-broadcasts").addEventListener("click", () => {
-    if (!searchQuery || !searchQuery.channel) return;
+  function findBroadcasts() {
+    if (!searchQuery || $("history-broadcasts").disabled) return;
     $("broadcasts-channel").value = searchQuery.channel;
     $("broadcasts-account").value = searchQuery.account;
     $("broadcasts-from").value = $("search-from").value;
     $("broadcasts-to").value = $("search-to").value;
     $("broadcasts-source").value = evidenceSource("search-source");
     navigate("broadcasts"); startBroadcastSearch();
-  });
+  }
+  $("open-channel-broadcasts").addEventListener("click", findBroadcasts);
+  $("history-broadcasts").addEventListener("click", findBroadcasts);
   window.addEventListener("hashchange", showSection);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshStatus(); else { dismissLoginSuggestions(); if (activeTimelineCancel) activeTimelineCancel(); } });
   showSection();

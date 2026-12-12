@@ -57,7 +57,7 @@ class Element {
   releasePointerCapture(pointerId) { this.capturedPointers.delete(pointerId); }
   getScreenCTM() {
     const { a, b, c, d, e, f } = this.screenMatrix;
-    return { inverse() { const determinant = a * d - b * c; return { a: d / determinant, b: -b / determinant, c: -c / determinant, d: a / determinant, e: (c * f - d * e) / determinant, f: (b * e - a * f) / determinant }; } };
+    return { a, b, c, d, e, f, inverse() { const determinant = a * d - b * c; return { a: d / determinant, b: -b / determinant, c: -c / determinant, d: a / determinant, e: (c * f - d * e) / determinant, f: (b * e - a * f) / determinant }; } };
   }
   createSVGPoint() { return { x: 0, y: 0, matrixTransform(matrix) { return { x: this.x * matrix.a + this.y * matrix.c + matrix.e, y: this.x * matrix.b + this.y * matrix.d + matrix.f }; } }; }
   async dispatch(name, details = {}) {
@@ -86,7 +86,7 @@ function createApp(override, origin = "http://127.0.0.1:3131", date = Date) {
   const navigation = ["channels", "history", "broadcasts", "health"].map((section) => {
     const element = new Element("a"); element.dataset.section = section; return element;
   });
-  const location = new URL(origin); location.hash = "#channels";
+  const location = new URL(origin);
   const calls = [];
   const documentListeners = new Map();
   const windowListeners = new Map();
@@ -162,7 +162,8 @@ test("untrusted account, channel, title, and error text stays literal", async ()
   });
   await settle();
   app.get("search-account").value = "account";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-events").dispatch("click"); await settle(); await settle();
   assert.match(app.get("search-results").textContent, /<img src=x/);
   await app.get("broadcasts-form").dispatch("submit"); await settle();
   assert.match(app.get("broadcasts-results").textContent, /<img src=x/);
@@ -175,7 +176,9 @@ test("late search replies cannot replace a newer account query", async () => {
   const app = createApp((target) => target.pathname === "/api/search" ? target.searchParams.get("account") === "old_account" ? old.promise : { observations: [event(2, "new_account")], next_before: null } : undefined);
   await settle();
   app.get("search-account").value = "old_account"; await app.get("search-form").dispatch("submit");
-  app.get("search-account").value = "new_account"; await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("history-show-events").dispatch("click"); await settle();
+  app.get("search-account").value = "new_account"; await app.get("search-form").dispatch("submit");
+  await app.get("history-show-events").dispatch("click"); await settle(); await settle();
   old.resolve({ observations: [event(1, "old_account")], next_before: null }); await settle();
   assert.match(app.get("search-results").textContent, /new_account/);
   assert.doesNotMatch(app.get("search-results").textContent, /old_account/);
@@ -186,6 +189,7 @@ test("editing filters during a request keeps the eventual response visibly stale
   const app = createApp((target) => target.pathname === "/api/search" ? pending.promise : undefined);
   await settle();
   app.get("search-account").value = "old_account"; await app.get("search-form").dispatch("submit");
+  await app.get("history-show-events").dispatch("click"); await settle();
   app.get("search-account").value = "new_account"; await app.get("search-account").dispatch("input");
   pending.resolve({ observations: [event(1, "old_account")], next_before: 1 }); await settle();
   assert.equal(app.get("search-results").classList.contains("stale"), true);
@@ -196,7 +200,8 @@ test("editing filters during a request keeps the eventual response visibly stale
 test("failed pagination keeps the successful page and reports that it may be stale", async () => {
   const app = createApp((target) => target.pathname === "/api/search" ? target.searchParams.has("before") ? { httpStatus: 500, error: { message: "Storage unavailable" } } : { observations: [event(8)], next_before: 8 } : undefined);
   await settle();
-  app.get("search-account").value = "sample_account"; await app.get("search-form").dispatch("submit"); await settle();
+  app.get("search-account").value = "sample_account"; await app.get("search-form").dispatch("submit");
+  await app.get("history-show-events").dispatch("click"); await settle(); await settle();
   await app.get("search-next").dispatch("click"); await settle();
   assert.match(app.get("search-results").textContent, /sample_account/);
   assert.match(app.get("search-message").textContent, /Storage unavailable.*previous page/);
@@ -242,7 +247,9 @@ test("interrupted sessions keep their end unknown and label the recovery time se
   const endBound = "2026-10-23T09:14:00Z";
   const app = createApp((target) => target.pathname.endsWith("/history") ? { sessions: [{ id: 1, channel: "sample_channel", started_at: "2026-10-23T09:00:00Z", ended_at: endBound, end_reason: "process_interrupted", end_uncertain: true, closed_recorded_at: received, observation_count: 2 }], next_before: null } : undefined);
   await settle(); app.get("search-channel").value = "sample_channel";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-context").dispatch("click"); await settle();
+  app.get("sessions-fold").open = true; await app.get("sessions-fold").dispatch("toggle"); await settle(); await settle();
   assert.match(app.get("sessions-results").textContent, /Unknown — interrupted/);
   assert.match(app.get("sessions-results").textContent, /Recovery recorded:/);
   const times = descendants(app.get("sessions-results")).filter((element) => element.tagName === "TIME");
@@ -315,7 +322,10 @@ test("local time ranges become UTC and invalid ranges never dispatch history req
   app.get("search-account").value = "sample_account";
   app.get("search-from").value = "2026-10-23T12:00:00";
   app.get("search-to").value = "2026-10-23T13:00:00";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-events").dispatch("click"); await settle();
+  await app.get("history-show-relationships").dispatch("click"); await settle();
+  await app.get("history-show-visits").dispatch("click"); await settle(); await settle();
   for (const pathname of ["/api/search", "/api/relationships", "/api/history"]) {
     const call = app.calls.find((item) => item.target.pathname === pathname);
     assert.equal(call.target.searchParams.get("from"), new Date("2026-10-23T12:00:00").toISOString());
@@ -336,7 +346,8 @@ test("separate visits retain positive receipt bounds, gap reasons, and uncertain
   const visit = (id, end_basis) => ({ id, account: "sample_account", channel: "sample_channel", session_id: id, first_observed_at: received, last_observed_at: received, start_basis: "names", end_basis, positive_observation_count: 2, uncertain: true });
   const app = createApp((target) => target.pathname === "/api/history" ? { visits: [visit(1, "coverage_gap"), visit(2, "open")], has_more: false } : undefined);
   await settle(); app.get("search-account").value = "sample_account";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-visits").dispatch("click"); await settle(); await settle();
   const result = app.get("visits-results");
   assert.equal(descendants(result).filter((item) => item.tagName === "SVG").length, 2);
   assert.match(result.textContent, /2 separate supported visits/);
@@ -371,7 +382,8 @@ test("point-in-time evidence separates observed, inferred, and unknown without a
 test("ambiguous delayed membership observations are not labeled as supported visits", async () => {
   const app = createApp((target) => target.pathname === "/api/history" ? { visits: [{ id: 4, account: "sample_account", channel: "sample_channel", session_id: 1, first_observed_at: received, last_observed_at: received, start_basis: "uncertain_names", end_basis: "open", positive_observation_count: 1, supported_visit: false, uncertain: true }], next_before: null } : undefined);
   await settle(); app.get("search-account").value = "sample_account";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-visits").dispatch("click"); await settle(); await settle();
   assert.match(app.get("visits-results").textContent, /0 separate supported visits/);
   assert.match(app.get("visits-results").textContent, /1 ambiguous observation segments/);
   assert.match(app.get("visits-results").textContent, /Observation only — ambiguous/);
@@ -387,7 +399,9 @@ test("metadata history keeps text literal and viewer samples unconnected with a 
     { checked_at: "2026-10-23T14:00:00Z", state: "live", title: "Changed title", game_name: "Category B", viewer_count: 20 },
   ], has_more: false } : undefined);
   await settle(); app.get("search-channel").value = "sample_channel";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-context").dispatch("click"); await settle();
+  app.get("metadata-fold").open = true; await app.get("metadata-fold").dispatch("toggle"); await settle(); await settle();
   const result = app.get("metadata-history-results");
   assert.match(result.textContent, /<svg onload/);
   assert.match(result.textContent, /Changed title/);
@@ -408,6 +422,9 @@ test("broadcast detail loads account summaries and separate visits within select
   await app.get("broadcasts-form").dispatch("submit"); await settle();
   const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events");
   await open.dispatch("click"); await settle();
+  await app.get("broadcast-show-broadcast-accounts").dispatch("click"); await settle();
+  await app.get("broadcast-show-broadcast-visits").dispatch("click"); await settle();
+  await app.get("broadcast-show-broadcast-events").dispatch("click"); await settle();
   assert.match(app.get("broadcast-accounts-results").textContent, /sample_account/);
   assert.match(app.get("broadcast-accounts-results").textContent, /Supported visits/);
   assert.match(app.get("broadcast-accounts-results").textContent, /Inferred — uncertain/);
@@ -515,6 +532,8 @@ test("memory-only database activity renders while aggregate status is still wait
     } };
   });
   await settle();
+  app.navigate("health");
+  app.get("health-details").open = true; await app.get("health-details").dispatch("toggle"); await settle();
   const activity = app.get("storage-activity");
   assert.match(activity.textContent, /Saving data/);
   assert.match(activity.textContent, /Running for32\.0 seconds/);
@@ -538,6 +557,8 @@ test("failed activity refresh retains its last snapshot as stale and rejects uns
     };
   });
   await settle();
+  app.navigate("health");
+  app.get("health-details").open = true; await app.get("health-details").dispatch("toggle"); await settle();
   const activity = app.get("storage-activity");
   assert.match(activity.textContent, /OperationUnknown/);
   assert.match(activity.textContent, /Waiting to start3/);
@@ -610,7 +631,8 @@ function timelineVisit(extra = {}) {
 
 function timelineElement(app, className, prefix = "timeline") { return descendants(app.get(prefix + "-results")).find((item) => item.classList.contains(className)); }
 function timelineChart(app, prefix = "timeline") { return descendants(app.get(prefix + "-results")).find((item) => item.tagName === "SVG"); }
-function timelineButton(app, text, prefix = "timeline") { return descendants(app.get(prefix + "-results")).find((item) => item.tagName === "BUTTON" && item.textContent === text); }
+function timelineButton(app, name, prefix = "timeline") { return descendants(app.get(prefix + "-results")).find((item) => item.tagName === "BUTTON" && (item.attributes["aria-label"] || item.textContent) === name); }
+async function openDisclosure(details) { details.open = true; await details.dispatch("toggle"); }
 function mouseAt(x, y = 78, extra = {}) { return { clientX: x, clientY: y, pointerId: 1, pointerType: "mouse", button: 0, isPrimary: true, ...extra }; }
 async function searchTimeline(app) { await settle(); app.get("search-account").value = "sample_account"; await app.get("search-form").dispatch("submit"); await settle(); }
 function metadataAt(extra = {}) {
@@ -972,11 +994,14 @@ test("legacy Community status leaves missing per-channel cadence and receipt-cha
   assert.equal(app.get("community-status").querySelector(".table-wrap"), null);
 });
 
-test("the desktop Until control spans the narrow result-size column while smaller layouts keep their columns", () => {
-  assert.match(html, /class="field search-until"><label for="search-to"/);
-  assert.match(stylesheet, /@media \(min-width: 901px\)\s*\{\s*#search-form \.search-until\s*\{\s*grid-column:\s*3\s*\/\s*-1;/);
+test("date and page controls are available on demand at desktop and mobile widths", async () => {
+  const app = createApp(); await settle();
+  assert.equal(app.get("search-filters").hidden, true);
+  await app.get("search-filters-button").dispatch("click");
+  assert.equal(app.get("search-filters").hidden, false);
+  assert.match(stylesheet, /\.filters \{[^}]*grid-template-columns: 1fr 1\.4fr 1\.4fr \.7fr;/);
   assert.match(stylesheet, /@media \(max-width: 900px\)[\s\S]*?\.search-form\s*\{\s*grid-template-columns: 1fr 1fr;/);
-  assert.match(stylesheet, /@media \(max-width: 600px\)[\s\S]*?\.search-form\s*\{\s*grid-template-columns: 1fr;/);
+  assert.match(stylesheet, /@media \(max-width: 600px\)[\s\S]*?\.filters, #health-overview \{ grid-template-columns: 1fr;/);
 });
 
 test("a Community write supersedes an older status refresh and triggers a current follow-up", async () => {
@@ -1029,7 +1054,8 @@ test("Community actions require acknowledgement and invalid receipt cursors rema
   assert.match(app.get("community-settings-message").textContent, /did not acknowledge/);
   assert.doesNotMatch(app.get("community-settings-message").textContent, /Sign-in requested/);
   app.get("search-account").value = "community_account"; app.get("search-source").value = "community";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-community").dispatch("click"); await settle(); await settle();
   assert.match(app.get("community-message").textContent, /invalid Community receipt cursor/);
   assert.match(app.get("timeline-results").textContent, /Community evidence is incomplete/);
   assert.doesNotMatch(app.get("timeline-results").textContent, /All returned pages/);
@@ -1043,18 +1069,21 @@ test("Community-only accounts render receipt ticks without IRC intervals and use
   await settle(); app.get("search-account").value = "community_account"; app.get("search-source").value = "community";
   await app.get("search-form").dispatch("submit"); await settle();
   assert.equal(app.get("irc-history").hidden, true);
-  assert.equal(app.get("community-history").hidden, false);
+  assert.equal(app.get("community-panel").hidden, true);
   assert.equal(app.calls.some((call) => ["/api/search", "/api/relationships", "/api/history"].includes(call.target.pathname)), false);
   assert.equal(descendants(timelineChart(app)).filter((item) => item.classList.contains("timeline-community")).length, 1);
   assert.equal(descendants(timelineChart(app)).some((item) => item.classList.contains("timeline-inference")), false);
   assert.equal(app.get("timeline-next").disabled, true);
-  const requests = app.calls.filter((call) => call.target.pathname === "/api/community/receipts");
-  assert.equal(requests.length, 2);
-  assert.equal(requests[0].target.searchParams.has("from_utc"), false);
-  assert.equal(requests[0].target.searchParams.has("to_utc"), false);
-  assert.equal(requests[1].target.searchParams.get("from_utc"), timelineFrom);
-  assert.equal(requests[1].target.searchParams.get("to_utc"), timelineTo);
-  assert.equal(requests[1].target.searchParams.get("limit"), "100");
+  const requests = () => app.calls.filter((call) => call.target.pathname === "/api/community/receipts");
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0].target.searchParams.get("from_utc"), timelineFrom);
+  assert.equal(requests()[0].target.searchParams.get("to_utc"), timelineTo);
+  assert.equal(requests()[0].target.searchParams.get("limit"), "100");
+  await app.get("history-show-community").dispatch("click"); await settle();
+  assert.equal(app.get("community-panel").hidden, false);
+  assert.equal(requests().length, 2);
+  assert.equal(requests()[1].target.searchParams.has("from_utc"), false);
+  assert.equal(requests()[1].target.searchParams.has("to_utc"), false);
   assert.match(app.get("community-results").textContent, /Moderator, Viewer/);
   assert.match(app.get("community-results").textContent, /Sample 700 · member 900/);
   assert.match(app.get("community-results").textContent, /Returned category · Moderators4/);
@@ -1080,13 +1109,15 @@ test("Community and IRC page cursors stay independent and IRC source performs no
     if (target.pathname === "/api/community/receipts") return target.searchParams.has("from_utc") ? { rows: [], next_before_member_id: null } : { rows: [communityReceipt(900)], next_before_member_id: target.searchParams.has("before_member_id") ? null : 900 };
   });
   await settle(); app.get("search-account").value = "sample_account"; app.get("search-limit").value = "250";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-community").dispatch("click"); await settle(); await settle();
   await app.get("community-next").dispatch("click"); await settle();
   const page = app.calls.find((call) => call.target.searchParams.has("before_member_id"));
   assert.equal(page.target.searchParams.get("before_member_id"), "900");
   assert.equal(page.target.searchParams.has("before"), false);
   assert.equal(page.target.searchParams.get("limit"), "100");
   assert.equal(app.get("search-page").textContent, "Page 1");
+  await app.get("history-show-events").dispatch("click"); await settle();
   await app.get("search-next").dispatch("click"); await settle();
   assert.equal(app.calls.filter((call) => call.target.pathname === "/api/search").at(-1).target.searchParams.get("before"), "8");
   const receipts = app.calls.filter((call) => call.target.pathname === "/api/community/receipts").length;
@@ -1104,7 +1135,9 @@ test("Community receipt pages reject late searches and keep edited filters visib
   });
   await settle(); app.get("search-source").value = "community";
   app.get("search-account").value = "old_account"; await app.get("search-form").dispatch("submit");
+  await app.get("history-show-community").dispatch("click"); await settle();
   app.get("search-account").value = "new_account"; await app.get("search-form").dispatch("submit");
+  await app.get("history-show-community").dispatch("click"); await settle();
   current.resolve({ rows: [communityReceipt(900, { account: "new_account" })], next_before_member_id: 900 }); await settle();
   old.resolve({ rows: [communityReceipt(800, { account: "old_account" })], next_before_member_id: null }); await settle();
   assert.match(app.get("community-results").textContent, /new_account/);
@@ -1125,7 +1158,7 @@ test("Community timeline load-more keeps the fixed axis, adds channels, and pres
   });
   await settle(); app.get("search-account").value = "community_account"; app.get("search-source").value = "community";
   await app.get("search-form").dispatch("submit"); await settle();
-  assert.match(app.get("timeline-results").textContent, /chart is incomplete/);
+  assert.match(app.get("timeline-results").textContent, /Additional Community receipts are available/);
   await timelineButton(app, "Zoom in").dispatch("click");
   const viewport = descendants(app.get("timeline-results")).find((element) => element.id === "timeline-viewport").textContent;
   await timelineButton(app, "Load more Community ticks").dispatch("click"); await settle();
@@ -1136,7 +1169,7 @@ test("Community timeline load-more keeps the fixed axis, adds channels, and pres
   assert.equal(descendants(app.get("timeline-results")).find((element) => element.id === "timeline-viewport").textContent, viewport);
   assert.equal(descendants(timelineChart(app)).filter((item) => item.classList.contains("timeline-community")).length, 2);
   assert.match(app.get("timeline-results").textContent, /second_channel/);
-  assert.match(app.get("timeline-results").textContent, /All returned pages for this query are loaded/);
+  assert.equal(timelineElement(app, "community-timeline-status").hidden, true);
 });
 
 test("failed Community timeline loading keeps IRC evidence and offers an explicit bounded retry", async () => {
@@ -1221,11 +1254,12 @@ test("Community-only broadcast lookup and timeline receipts use the selected sou
   assert.equal(app.calls.find((call) => call.target.pathname === "/api/broadcasts").target.searchParams.get("source"), "community");
   const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events");
   await open.dispatch("click"); await settle();
+  await app.get("broadcast-show-broadcast-community").dispatch("click"); await settle();
   const requests = app.calls.filter((call) => call.target.pathname === "/api/community/receipts");
   assert.equal(requests.length, 2);
-  assert.equal(requests[1].target.searchParams.get("broadcast_id"), "9");
-  assert.equal(requests[1].target.searchParams.get("from_utc"), clippedFrom);
-  assert.equal(requests[1].target.searchParams.get("to_utc"), clippedTo);
+  assert.equal(requests[0].target.searchParams.get("broadcast_id"), "9");
+  assert.equal(requests[0].target.searchParams.get("from_utc"), clippedFrom);
+  assert.equal(requests[0].target.searchParams.get("to_utc"), clippedTo);
   assert.equal(app.get("broadcast-community").hidden, false);
   assert.equal(app.get("broadcast-irc-evidence").hidden, true);
   assert.equal(descendants(timelineChart(app, "broadcast-timeline")).filter((item) => item.classList.contains("timeline-community")).length, 1);
@@ -1261,9 +1295,8 @@ test("timeline receipt hover debounces exact positive times and keeps historical
 test("timeline metadata reserves a bounded scrollable panel and keeps completed long results readable without replacing the chart", async () => {
   const hoverRule = stylesheet.match(/\.timeline-hover\s*\{([^}]+)\}/)[1];
   const styles = new Map(hoverRule.split(";").filter((declaration) => declaration.includes(":")).map((declaration) => declaration.split(":").map((part) => part.trim())));
-  assert.match(styles.get("height"), /^\d+(?:\.\d+)?rem$/);
-  assert.ok(parseFloat(styles.get("height")) >= 6 && parseFloat(styles.get("height")) <= 12);
-  assert.equal(styles.has("min-height"), false);
+  assert.match(styles.get("max-height"), /^\d+(?:\.\d+)?rem$/);
+  assert.ok(parseFloat(styles.get("max-height")) <= 8);
   assert.equal(styles.get("overflow-y"), "auto"); assert.equal(styles.get("overflow-wrap"), "anywhere");
   assert.equal(styles.get("min-width"), "0"); assert.equal(styles.get("max-width"), "100%");
   assert.equal(styles.get("scrollbar-gutter"), "stable");
@@ -1277,10 +1310,10 @@ test("timeline metadata reserves a bounded scrollable panel and keeps completed 
   const chart = timelineChart(app), hover = timelineElement(app, "timeline-hover");
   const viewportText = timelineElement(app, "timeline-viewport").textContent;
   const stable = () => { assert.equal(timelineChart(app), chart); assert.equal(timelineElement(app, "timeline-hover"), hover); assert.equal(timelineElement(app, "timeline-viewport").textContent, viewportText); };
-  stable(); assert.match(hover.textContent, /Hover or focus/);
+  stable(); assert.match(hover.textContent, /Hover or focus/); assert.equal(hover.classList.contains("has-selection"), false);
   const points = descendants(chart).filter((item) => item.tagName === "CIRCLE");
   await points[0].dispatch("pointerenter", mouseAt(380)); await app.advance(180);
-  stable(); assert.match(hover.textContent, /Loading stored broadcast metadata/);
+  stable(); assert.match(hover.textContent, /Loading stored broadcast metadata/); assert.equal(hover.classList.contains("has-selection"), true);
   const staleRequest = app.calls.find((item) => item.target.pathname.endsWith("/metadata/at"));
   points[1].focus(); await app.advance(180);
   assert.equal(staleRequest.options.signal.aborted, true);
@@ -1420,23 +1453,87 @@ test("timeline zoom buttons clip only loaded evidence, keep the query fixed and 
   await searchTimeline(app);
   const requests = app.calls.length;
   const reset = timelineButton(app, "Reset zoom");
-  assert.equal(reset.disabled, true); assert.equal(timelineButton(app, "Zoom out").disabled, true);
+  assert.equal(reset.disabled, true); assert.equal(timelineButton(app, "Zoom out").disabled, false);
   const zoomIn = timelineButton(app, "Zoom in"); zoomIn.focus(); await zoomIn.dispatch("click");
   assert.equal(app.document.activeElement, zoomIn);
-  assert.match(timelineElement(app, "timeline-viewport").textContent, /2026-10-23T11:00:00.000Z.*2026-10-23T13:00:00.000Z/);
-  assert.match(timelineElement(app, "timeline-period").textContent, /query period.*2026-10-23T10:00:00.000Z.*2026-10-23T14:00:00.000Z/);
-  assert.match(app.get("timeline-results").textContent, /additional evidence.*other pages/);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-10-23T11:00:00.000Z.*2026-10-23T13:00:00.000Z/);
+  assert.match(app.get("timeline-results").textContent, /additional IRC evidence.*other pages/i);
   assert.equal(descendants(timelineChart(app)).filter((item) => item.tagName === "CIRCLE").length, 2);
   assert.equal(descendants(timelineChart(app)).filter((item) => item.tagName === "POLYGON").length, 0);
   assert.equal(timelineElement(app, "timeline-inference").attributes.width, "790");
   assert.ok(descendants(timelineChart(app)).some((item) => item.attributes.fill === "url(#timeline-hatch)"));
   assert.equal(reset.disabled, false);
   await timelineButton(app, "Zoom out").dispatch("click");
-  assert.match(timelineElement(app, "timeline-viewport").textContent, /2026-10-23T10:00:00.000Z.*2026-10-23T14:00:00.000Z/);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-10-23T10:00:00.000Z.*2026-10-23T14:00:00.000Z/);
   await zoomIn.dispatch("click"); await reset.dispatch("click");
   assert.equal(reset.disabled, true);
   assert.equal(descendants(timelineChart(app)).filter((item) => item.tagName === "POLYGON").length, 1);
   assert.equal(app.calls.length, requests);
+});
+
+test("full-range minus widens the pinned timeline through retained history and resets the evidence cursor", async () => {
+  const oldest = "2026-03-01T14:00:00.000Z";
+  const fromDays = (days) => new Date(Date.parse(timelineTo) - days * 86_400_000).toISOString();
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    const params = target.searchParams;
+    const from = params.get("range") === "all" ? oldest : params.get("from") || fromDays(7);
+    const to = params.get("to") || timelineTo;
+    return timeline([timelineVisit()], { effective_range: { from, to }, has_more: !params.has("before"), next_before: params.has("before") ? null : 10 });
+  });
+  app.navigate("history"); app.get("search-source").value = "irc";
+  await searchTimeline(app);
+  const calls = () => app.calls.filter((call) => call.target.pathname === "/api/timeline");
+  await app.get("timeline-next").dispatch("click"); await settle();
+  assert.equal(app.get("timeline-page").textContent, "Page 2");
+  for (const days of [14, 28, 56, "all"]) {
+    const minus = timelineButton(app, "Zoom out");
+    minus.focus(); await minus.dispatch("click"); await settle();
+    const params = calls().at(-1).target.searchParams;
+    assert.equal(params.get("from"), days === "all" ? null : fromDays(days));
+    assert.equal(params.get("range"), days === "all" ? "all" : null);
+    assert.equal(params.get("to"), timelineTo);
+    assert.equal(params.has("before"), false);
+    assert.equal(app.get("timeline-range").value, String(days));
+    assert.equal(app.get("timeline-page").textContent, "Page 1");
+    assert.equal(app.document.activeElement, days === "all" ? timelineElement(app, "timeline-viewport") : timelineButton(app, "Zoom out"));
+  }
+  assert.equal(timelineButton(app, "Zoom out").disabled, true);
+  await app.get("timeline-next").dispatch("click"); await settle();
+  const params = calls().at(-1).target.searchParams;
+  assert.equal(params.get("from"), oldest);
+  assert.equal(params.get("to"), timelineTo);
+  assert.equal(params.get("before"), "10");
+  assert.equal(params.has("range"), false);
+  assert.equal(timelineButton(app, "Zoom out").disabled, true);
+});
+
+test("widening retries failures and keeps the existing axis if retained history starts later", async () => {
+  const from = "2026-07-01T14:00:00.000Z", oldest = "2026-09-01T14:00:00.000Z";
+  let unavailable = true;
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    if (target.searchParams.get("range") === "all") {
+      if (unavailable) return { httpStatus: 503, error: { message: "History temporarily unavailable" } };
+      return timeline([timelineVisit()], { effective_range: { from: oldest, to: timelineTo } });
+    }
+    return timeline([timelineVisit()], { effective_range: { from, to: timelineTo } });
+  });
+  app.get("search-source").value = "irc"; await searchTimeline(app);
+  const chart = timelineChart(app), minus = timelineButton(app, "Zoom out");
+  await minus.dispatch("click"); await settle();
+  assert.equal(timelineChart(app), chart);
+  assert.equal(app.get("timeline-range").value, "");
+  assert.match(app.get("timeline-message").textContent, /History temporarily unavailable/);
+  unavailable = false;
+  await minus.dispatch("click"); await settle();
+  const calls = app.calls.filter((call) => call.target.pathname === "/api/timeline");
+  assert.equal(calls.length, 4);
+  assert.equal(calls.at(-1).target.searchParams.get("from"), from);
+  assert.equal(calls.at(-1).target.searchParams.get("to"), timelineTo);
+  assert.equal(app.get("timeline-range").value, "all");
+  assert.equal(timelineButton(app, "Zoom out").disabled, true);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-07-01.*2026-10-23/);
 });
 
 test("timeline reverse selection uses transformed screen coordinates and never fabricates clipped endpoint dots", async () => {
@@ -1445,7 +1542,7 @@ test("timeline reverse selection uses transformed screen coordinates and never f
   const requests = app.calls.length, chart = timelineChart(app);
   // A responsive chart after horizontal scrolling: local coordinates are scaled and translated on screen.
   chart.screenMatrix = { a: .9, b: 0, c: 0, d: .9, e: -150, f: 100 };
-  const screen = (x) => mouseAt(x * .9 - 150, 78 * .9 + 100);
+  const screen = (x) => mouseAt(x * .9 - 150, 65 * .9 + 100);
   const down = await chart.dispatch("pointerdown", screen(673.75));
   assert.equal(down.defaultPrevented, true); assert.equal(chart.hasPointerCapture(1), true);
   await chart.dispatch("pointermove", screen(476.25));
@@ -1457,7 +1554,7 @@ test("timeline reverse selection uses transformed screen coordinates and never f
   assert.equal(chart.hasPointerCapture(1), true);
   await chart.dispatch("pointerup", screen(476.25));
   assert.equal(chart.hasPointerCapture(1), false);
-  assert.match(timelineElement(app, "timeline-viewport").textContent, /2026-10-23T11:30:00.000Z.*2026-10-23T12:30:00.000Z/);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-10-23T11:30:00.000Z.*2026-10-23T12:30:00.000Z/);
   const points = descendants(timelineChart(app)).filter((item) => item.tagName === "CIRCLE");
   assert.equal(points.length, 1); assert.equal(points[0].attributes.cx, "575");
   assert.equal(timelineElement(app, "timeline-inference").attributes.x, "180");
@@ -1477,12 +1574,12 @@ test("timeline drag clamps outside endpoints, handles both directions and ignore
   await chart.dispatch("pointermove", mouseAt(1300));
   assert.equal(timelineElement(app, "timeline-selection").attributes.width, "395");
   await chart.dispatch("pointerup", mouseAt(1300));
-  assert.match(timelineElement(app, "timeline-viewport").textContent, /2026-10-23T12:00:00.000Z.*2026-10-23T14:00:00.000Z/);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-10-23T12:00:00.000Z.*2026-10-23T14:00:00.000Z/);
   const point = descendants(timelineChart(app)).find((item) => item.tagName === "CIRCLE");
   assert.equal(point.attributes.cx, "180"); assert.match(point.textContent, /Last positive/);
   await timelineButton(app, "Reset zoom").dispatch("click"); chart = timelineChart(app);
   await chart.dispatch("pointerdown", mouseAt(575)); await chart.dispatch("pointerup", mouseAt(30));
-  assert.match(timelineElement(app, "timeline-viewport").textContent, /2026-10-23T10:00:00.000Z.*2026-10-23T12:00:00.000Z/);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-10-23T10:00:00.000Z.*2026-10-23T12:00:00.000Z/);
   assert.equal(descendants(timelineChart(app)).filter((item) => item.tagName === "CIRCLE").length, 1);
 });
 
@@ -1523,21 +1620,194 @@ test("timeline pages retain zoom and fixed query bounds while a new search reset
   await timelineButton(app, "Zoom in").dispatch("click");
   await app.get("timeline-next").dispatch("click"); await settle();
   assert.equal(timelineButton(app, "Reset zoom").disabled, false);
-  assert.match(timelineElement(app, "timeline-viewport").textContent, /2026-10-23T11:00:00.000Z.*2026-10-23T13:00:00.000Z/);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-10-23T11:00:00.000Z.*2026-10-23T13:00:00.000Z/);
   let request = app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1);
   assert.equal(request.target.searchParams.get("from"), timelineFrom); assert.equal(request.target.searchParams.get("to"), timelineTo);
   await app.get("timeline-previous").dispatch("click"); await settle();
   assert.equal(timelineButton(app, "Reset zoom").disabled, false);
-  assert.match(timelineElement(app, "timeline-viewport").textContent, /2026-10-23T11:00:00.000Z.*2026-10-23T13:00:00.000Z/);
+  assert.match(timelineElement(app, "timeline-viewport").title, /2026-10-23T11:00:00.000Z.*2026-10-23T13:00:00.000Z/);
   await app.get("search-form").dispatch("submit"); await settle();
   assert.equal(timelineButton(app, "Reset zoom").disabled, true);
   request = app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1);
   assert.equal(request.target.searchParams.has("from"), false); assert.equal(request.target.searchParams.has("to"), false);
 });
 
+test("history timeline range presets reload and reset only the chart", async () => {
+  const localUntil = "2026-10-23T14:00:00";
+  const until = new Date(localUntil).toISOString();
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    return timeline([], { effective_range: {
+      from: target.searchParams.get("from") || new Date(Date.parse(until) - 7 * 86_400_000).toISOString(),
+      to: target.searchParams.get("to") || until,
+    } });
+  });
+  const control = app.get("timeline-range");
+  const calls = () => app.calls.filter((item) => item.target.pathname === "/api/timeline");
+  assert.equal(app.get("timeline-range-form").hidden, true);
+
+  app.get("search-to").value = localUntil;
+  app.get("search-source").value = "irc";
+  await searchTimeline(app);
+  assert.equal(app.get("timeline-range-form").hidden, false);
+  assert.equal(app.get("timeline-range-controls").disabled, false);
+  assert.equal(calls()[0].target.searchParams.has("from"), false);
+
+  await timelineButton(app, "Zoom in").dispatch("click");
+  assert.equal(timelineButton(app, "Reset zoom").disabled, false);
+  const originalHistory = app.get("search-results").textContent;
+  const eventRequests = app.calls.filter((item) => item.target.pathname === "/api/search").length;
+  for (const days of [90, 30, 14, 7]) {
+    control.value = String(days);
+    await control.dispatch("change");
+    const query = calls().at(-1).target.searchParams;
+    assert.equal(query.get("account"), "sample_account");
+    assert.equal(query.get("to"), until);
+    assert.equal(Date.parse(query.get("to")) - Date.parse(query.get("from")), days * 86_400_000);
+    assert.equal(query.has("before"), false);
+    assert.equal(timelineButton(app, "Reset zoom").disabled, true);
+  }
+  assert.equal(app.get("search-to").value, localUntil);
+  assert.equal(app.get("search-results").textContent, originalHistory);
+  assert.equal(app.calls.filter((item) => item.target.pathname === "/api/search").length, eventRequests);
+
+  control.value = "";
+  await control.dispatch("change");
+  assert.equal(calls().at(-1).target.searchParams.has("from"), false);
+  const before = calls().length;
+  await app.get("search-account").dispatch("input");
+  assert.equal(app.get("timeline-range-controls").disabled, true);
+  control.value = "90";
+  await control.dispatch("change");
+  assert.equal(calls().length, before);
+});
+
+test("custom timeline dates accept arbitrary history ranges and validate their order", async () => {
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    return timeline([], { effective_range: {
+      from: target.searchParams.get("from") || timelineFrom,
+      to: target.searchParams.get("to") || timelineTo,
+    } });
+  });
+  await searchTimeline(app);
+  app.get("timeline-range").value = "custom";
+  await app.get("timeline-range").dispatch("change");
+  assert.equal(app.get("timeline-custom-dates").hidden, false);
+  const from = app.get("timeline-custom-from");
+  const to = app.get("timeline-custom-to");
+  const form = app.get("timeline-range-form");
+  const calls = () => app.calls.filter((item) => item.target.pathname === "/api/timeline");
+
+  from.value = "2027-01-01T00:00:00.001";
+  to.value = "2026-04-04T00:00:00.003";
+  const before = calls().length;
+  await form.dispatch("submit");
+  assert.match(app.get("timeline-range-message").textContent, /end time must be later/);
+  assert.equal(calls().length, before);
+
+  from.value = "2024-01-01T00:00:00.001";
+  await form.dispatch("submit");
+  const params = calls().at(-1).target.searchParams;
+  assert.equal(params.get("from"), from.value + "Z");
+  assert.equal(params.get("to"), to.value + "Z");
+  assert.match(timelineElement(app, "timeline-viewport").title, /2024.*2026/);
+  assert.equal(app.get("timeline-range-message").textContent, "");
+  assert.equal(app.get("search-from").value, "");
+  assert.equal(app.get("search-to").value, "");
+});
+
+test("pending preset results refresh untouched custom dates without clobbering user edits", async () => {
+  for (const editDates of [false, true]) {
+    const pending = deferred();
+    const effective = { from: "2026-10-25T00:30:00.001Z", to: "2026-10-25T01:30:00.001Z" };
+    const app = createApp((target) => {
+      if (target.pathname !== "/api/timeline") return;
+      if (target.searchParams.get("range") === "all") return pending.promise;
+      return timeline([], { effective_range: {
+        from: target.searchParams.get("from") || timelineFrom,
+        to: target.searchParams.get("to") || timelineTo,
+      } });
+    });
+    await searchTimeline(app);
+    const control = app.get("timeline-range");
+    control.value = "all";
+    const loading = control.dispatch("change");
+    control.value = "custom";
+    await control.dispatch("change");
+    const from = app.get("timeline-custom-from");
+    const to = app.get("timeline-custom-to");
+    // Real datetime-local inputs omit zero seconds and fractional digits.
+    from.value = editDates ? "2024-01-01T10:00" : timelineFrom.slice(0, 16);
+    to.value = timelineTo.slice(0, 16);
+    pending.resolve(timeline([], { effective_range: effective }));
+    await loading;
+    if (editDates) {
+      assert.equal(from.value, "2024-01-01T10:00");
+      assert.equal(to.value, timelineTo.slice(0, 16));
+    } else {
+      assert.equal(from.value, effective.from.slice(0, -1));
+      assert.equal(to.value, effective.to.slice(0, -1));
+      await app.get("timeline-range-form").dispatch("submit");
+      const query = app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1).target.searchParams;
+      assert.equal(query.get("from"), effective.from);
+      assert.equal(query.get("to"), effective.to);
+    }
+  }
+});
+
+test("all-history pages pin the returned dates and reloading a zoom can reveal older evidence", async () => {
+  const oldest = "2024-01-02T10:00:00.000Z";
+  const oldVisit = timelineVisit({ channel: "older_channel", first_observed_at: oldest, last_observed_at: oldest,
+    inference_from: null, inference_to: null, markers: [{ observation_id: 1, at: oldest, kind: "first_positive", basis: "join" }] });
+  const app = createApp((target) => {
+    if (target.pathname !== "/api/timeline") return;
+    const params = target.searchParams;
+    if (params.get("range") === "all" || params.has("before")) {
+      return timeline([timelineVisit()], { effective_range: { from: oldest, to: timelineTo }, has_more: !params.has("before"), next_before: params.has("before") ? null : 10 });
+    }
+    if (params.get("from") === oldest) return timeline([oldVisit], { effective_range: { from: oldest, to: params.get("to") } });
+    return timeline([timelineVisit()]);
+  });
+  await searchTimeline(app);
+  const control = app.get("timeline-range");
+  const lastTimeline = () => app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1).target.searchParams;
+  const priorModelRequests = app.calls.filter((item) => item.target.pathname === "/api/community/presence").length;
+  control.value = "all";
+  await control.dispatch("change");
+  assert.equal(lastTimeline().get("range"), "all");
+  assert.equal(lastTimeline().has("from"), false);
+  assert.match(app.get("timeline-results").textContent, /queries of 31 days or less/);
+  assert.match(timelineChart(app).textContent, /2024/);
+  assert.equal(app.calls.filter((item) => item.target.pathname === "/api/community/presence").length, priorModelRequests);
+  assert.doesNotMatch(timelineChart(app).textContent, /older_channel/);
+
+  await app.get("timeline-next").dispatch("click");
+  await settle();
+  assert.equal(lastTimeline().get("before"), "10");
+  assert.equal(lastTimeline().get("from"), oldest);
+  assert.equal(lastTimeline().get("to"), timelineTo);
+  assert.equal(lastTimeline().has("range"), false);
+
+  const chart = timelineChart(app);
+  await chart.dispatch("pointerdown", mouseAt(180));
+  await chart.dispatch("pointerup", mouseAt(350));
+  await timelineButton(app, "Load visible range").dispatch("click");
+  await settle();
+  assert.equal(control.value, "custom");
+  assert.equal(lastTimeline().get("from"), oldest);
+  assert.ok(Date.parse(lastTimeline().get("to")) < Date.parse(timelineTo));
+  assert.equal(lastTimeline().has("before"), false);
+  assert.equal(lastTimeline().has("range"), false);
+  assert.match(timelineChart(app).textContent, /older_channel/);
+  const loadedBounds = [lastTimeline().get("from"), lastTimeline().get("to")];
+  await app.get("timeline-range-form").dispatch("submit");
+  assert.deepEqual([lastTimeline().get("from"), lastTimeline().get("to")], loadedBounds);
+});
+
 test("broadcast search keeps account first and omits an empty optional channel when listing account associations", async () => {
-  const accountLabel = html.indexOf('<label for="broadcasts-account">Viewer / account login</label>');
-  const channelLabel = html.indexOf('<label for="broadcasts-channel">Channel login (optional)</label>');
+  const accountLabel = html.indexOf('<label for="broadcasts-account">Viewer login</label>');
+  const channelLabel = html.indexOf('<label for="broadcasts-channel">Channel login</label>');
   assert.ok(accountLabel >= 0 && channelLabel > accountLabel);
   assert.match(html, /Leave Channel login blank to list this account across all channels/);
   const app = createApp(); await settle();
@@ -1563,12 +1833,15 @@ test("account timeline queries exact account, optional channel, and a bounded ev
   assert.equal(call.target.searchParams.has("channel"), false);
   assert.equal(call.target.searchParams.get("limit"), "25");
   assert.equal(call.target.searchParams.has("from"), false);
-  assert.ok(app.calls.some((item) => item.target.pathname === "/api/search"));
-  assert.ok(app.calls.some((item) => item.target.pathname === "/api/history"));
+  assert.equal(app.calls.some((item) => item.target.pathname === "/api/search" || item.target.pathname === "/api/history"), false);
   const elements = descendants(app.get("timeline-results"));
   assert.equal(elements.filter((item) => item.classList.contains("timeline-unknown")).length, 2);
   assert.equal(elements.filter((item) => item.classList.contains("timeline-channel")).map((item) => item._text).join(","), "another_channel,sample_channel");
   assert.equal(elements.filter((item) => item.tagName === "SVG").length, 1);
+  await app.get("history-show-events").dispatch("click"); await settle();
+  await app.get("history-show-visits").dispatch("click"); await settle();
+  assert.ok(app.calls.some((item) => item.target.pathname === "/api/search"));
+  assert.ok(app.calls.some((item) => item.target.pathname === "/api/history"));
   app.get("search-channel").value = "sample_channel";
   await app.get("search-form").dispatch("submit"); await settle();
   call = app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1);
@@ -1579,7 +1852,7 @@ test("timeline keyset pagination pins the effective axis, warns about unloaded e
   const app = createApp((target) => target.pathname === "/api/timeline" ? timeline([timelineVisit()], { has_more: !target.searchParams.has("before"), next_before: target.searchParams.has("before") ? null : 10 }) : undefined);
   await settle(); app.get("search-account").value = "sample_account";
   await app.get("search-form").dispatch("submit"); await settle();
-  assert.match(app.get("timeline-results").textContent, /additional evidence.*other pages/i);
+  assert.match(app.get("timeline-results").textContent, /additional IRC evidence.*other pages/i);
   const firstAxis = descendants(app.get("timeline-results")).filter((item) => item.classList.contains("timeline-axis-label")).map((item) => item.textContent);
   await app.get("timeline-next").dispatch("click"); await settle();
   let call = app.calls.filter((item) => item.target.pathname === "/api/timeline").at(-1);
@@ -1633,6 +1906,7 @@ test("separate sessions, ambiguous segments, out-of-order evidence and PART-only
   assert.equal(elements.filter((item) => item.classList.contains("timeline-departure")).length, 1);
   const spans = elements.filter((item) => item.classList.contains("timeline-inference"));
   assert.ok(Number(spans[0].attributes.x) + Number(spans[0].attributes.width) < Number(spans[1].attributes.x));
+  await openDisclosure(timelineElement(app, "timeline-details"));
   assert.match(app.get("timeline-results").textContent, /Ambiguous observation only/);
   assert.match(app.get("timeline-results").textContent, /Out-of-order evidence/);
   assert.match(app.get("timeline-results").textContent, /PART only/);
@@ -1648,8 +1922,6 @@ test("IRC timeline empty evidence remains unknown and IRC channel-only searches 
   app.get("search-account").value = "sample_account";
   await app.get("search-form").dispatch("submit"); await settle();
   assert.match(app.get("timeline-results").textContent, /entire visible period remains unknown/);
-  assert.match(app.get("timeline-results").textContent, /not.*absence/);
-  assert.match(app.get("timeline-results").textContent, /No confidence percentage is calibrated/);
   assert.doesNotMatch(app.get("timeline-results").textContent, /99%|confirmed absence|verified absence|absent for/i);
   assert.equal(descendants(app.get("timeline-results")).filter((item) => item.classList.contains("timeline-unknown")).length, 1);
 });
@@ -1679,6 +1951,11 @@ test("IRC broadcast timeline requires an exact account and requests only the sel
   assert.equal(call.target.searchParams.get("to"), new Date("2026-10-23T14:00:00").toISOString());
   assert.match(app.get("broadcast-timeline-results").textContent, /Broadcast metadata window/);
   assert.equal(descendants(app.get("broadcast-timeline-results")).filter((item) => item.classList.contains("timeline-window")).length, 1);
+  const requests = app.calls.length;
+  const minus = timelineButton(app, "Zoom out", "broadcast-timeline");
+  assert.equal(minus.disabled, true);
+  await minus.dispatch("click");
+  assert.equal(app.calls.length, requests);
 });
 
 test("timeline renders hostile text literally with an accessible shared chart and keyboard reachable exact table", async () => {
@@ -1697,6 +1974,8 @@ test("timeline renders hostile text literally with an accessible shared chart an
   scroll.focus(); assert.equal(app.document.activeElement, scroll);
   const details = elements.find((item) => item.tagName === "DETAILS" && item.classList.contains("timeline-details"));
   assert.equal(details.children[0].tagName, "SUMMARY");
+  assert.equal(descendants(details).some((item) => item.tagName === "TABLE"), false);
+  await openDisclosure(details);
   assert.ok(descendants(details).some((item) => item.tagName === "TABLE"));
   assert.ok(descendants(details).some((item) => item.tagName === "TIME" && item.dateTime === new Date(received).toISOString()));
   assert.match(details.textContent, /positive receipt|Join|join/i);
@@ -1715,7 +1994,9 @@ test("a valid wide 25-character channel label stays within its slot while full i
   const plot = elements.find((item) => item.classList.contains("timeline-unknown"));
   assert.ok(Number(label.attributes.x) + Number(label.attributes.textLength) <= Number(plot.attributes.x) - 12);
   assert.equal(label.children.find((item) => item.tagName === "TITLE").textContent, channel);
-  const evidenceTable = elements.find((item) => item.tagName === "TABLE");
+  const details = timelineElement(app, "timeline-details");
+  await openDisclosure(details);
+  const evidenceTable = descendants(details).find((item) => item.tagName === "TABLE");
   assert.ok(evidenceTable.textContent.includes(channel));
 });
 
@@ -1740,7 +2021,7 @@ test("timeline request generations reject late replies and edited filters keep r
   assert.equal(app.calls.length, countBefore);
 });
 
-test("timeline failure retains the previous evidence page, rejects changed axes, and bounds overly wide requests", async () => {
+test("timeline failure retains the previous evidence page and rejects changed axes on pagination", async () => {
   let changeAxis = false;
   const app = createApp((target) => target.pathname === "/api/timeline" ? target.searchParams.has("before") ? changeAxis ? timeline([], { effective_range: { from: "2026-10-22T10:00:00Z", to: timelineTo } }) : { httpStatus: 500, error: { message: "Timeline storage unavailable" } } : timeline([timelineVisit()], { has_more: true, next_before: 10 }) : undefined);
   await settle(); app.get("search-account").value = "sample_account";
@@ -1752,11 +2033,7 @@ test("timeline failure retains the previous evidence page, rejects changed axes,
   changeAxis = true;
   await app.get("timeline-next").dispatch("click"); await settle();
   assert.match(app.get("timeline-message").textContent, /period changed unexpectedly.*previous page/);
-  const requests = app.calls.filter((item) => item.target.pathname === "/api/timeline").length;
-  app.get("search-from").value = "2026-08-01T00:00:00"; app.get("search-to").value = "2026-10-23T00:00:00";
-  await app.get("search-form").dispatch("submit"); await settle();
-  assert.match(app.get("timeline-message").textContent, /maximum of 31 days/);
-  assert.equal(app.calls.filter((item) => item.target.pathname === "/api/timeline").length, requests);
+
 });
 
 test("editing timeline filters in flight preserves a stale warning after the pending response", async () => {
@@ -1787,11 +2064,11 @@ test("a channel-only search clears an in-flight account timeline without a late 
   assert.equal(app.get("timeline-results").attributes["aria-busy"], "false");
 });
 
-test("disjoint broadcast timeline period reports unknown without manufacturing an axis or receipt markers", async () => {
+test("empty account timeline reports unknown without manufacturing an axis or receipt markers", async () => {
   const app = createApp((target) => target.pathname === "/api/timeline" ? timeline([], { empty: true, effective_range: { from: timelineFrom, to: timelineFrom } }) : undefined);
   await settle(); app.get("search-account").value = "sample_account";
   await app.get("search-form").dispatch("submit"); await settle();
-  assert.match(app.get("timeline-results").textContent, /No overlapping timeline period/);
+  assert.match(app.get("timeline-results").textContent, /No retained collection receipts/);
   assert.equal(descendants(app.get("timeline-results")).some((item) => item.tagName === "SVG"), false);
 });
 
@@ -1866,11 +2143,11 @@ test("keyboard navigation retains input focus and Enter accepts only a highlight
   assert.equal(app.get("search-account-suggestions").hidden, true);
   assert.equal(input.attributes["aria-expanded"], "false");
   assert.equal(input.attributes["aria-activedescendant"], undefined);
-  assert.equal(app.calls.some((call) => call.target.pathname === "/api/search"), false);
+  assert.equal(app.calls.some((call) => call.target.pathname === "/api/timeline"), false);
   await app.advance(300); assert.equal(suggestionCalls(app).length, 1);
   assert.equal((await input.dispatch("keydown", { key: "Enter" })).defaultPrevented, false);
   await app.get("search-form").dispatch("submit"); await settle();
-  assert.equal(app.calls.find((call) => call.target.pathname === "/api/search").target.searchParams.get("account"), "sample_a");
+  assert.equal(app.calls.find((call) => call.target.pathname === "/api/timeline").target.searchParams.get("account"), "sample_a");
 });
 
 test("mouse and touch selection fill only their field and keep both forms idle until normal submission", async () => {
@@ -1954,7 +2231,7 @@ test("empty and unavailable suggestions explain manual entry and never prevent n
     assert.equal(app.get("search-account-listbox").children.length, 0);
     assert.equal((await app.get("search-account").dispatch("keydown", { key: "Enter" })).defaultPrevented, false);
     await app.get("search-form").dispatch("submit"); await settle();
-    assert.equal(app.calls.find((call) => call.target.pathname === "/api/search").target.searchParams.get("account"), "manual_exact");
+    assert.equal(app.calls.find((call) => call.target.pathname === "/api/timeline").target.searchParams.get("account"), "manual_exact");
     assert.equal(app.get("search-account-suggestions").hidden, true);
   }
 });
@@ -1982,7 +2259,8 @@ test("selecting a stored login marks existing results stale without a new search
   const app = createApp((target) => target.pathname === "/api/suggestions" ? { kind: "account", suggestions: ["sample_known"] } : undefined);
   await settle(); app.navigate("history");
   app.get("search-account").value = "sample";
-  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("search-form").dispatch("submit");
+  await app.get("history-show-events").dispatch("click"); await settle(); await settle();
   const before = app.calls.filter((call) => call.target.pathname === "/api/search").length;
   app.get("search-account").focus(); await app.advance(180);
   await app.get("search-account-listbox").children[0].dispatch("click");
@@ -2026,7 +2304,57 @@ const modelControl = (app, key, prefix = "timeline") => descendants(app.get(pref
 async function searchModel(app, channel = "", source = "all") {
   await settle(); app.navigate("history"); app.get("search-account").value = "sample_account"; app.get("search-channel").value = channel; app.get("search-source").value = source;
   await app.get("search-form").dispatch("submit"); await settle();
+  if (source !== "irc") { await openDisclosure(modelControl(app, "enabled")); await settle(); }
 }
+
+test("timeline fits dense channel rows and builds optional evidence only when expanded", async () => {
+  const app = createApp((target) => {
+    if (target.pathname === "/api/timeline") return timeline(Array.from({ length: 25 }, (_, index) => timelineVisit({ id: index + 1, channel: "channel_" + index })));
+    if (target.pathname === "/api/community/presence") return communityModel(target);
+    if (target.pathname === "/api/community/receipts") return { rows: [communityReceipt(900)], next_before_member_id: null };
+  });
+  app.navigate("history"); await searchTimeline(app);
+  const chart = timelineChart(app);
+  const channels = descendants(chart).filter((item) => item.classList.contains("timeline-channel"));
+  assert.equal(channels.length, 26);
+  assert.ok(Number(channels[1].attributes.y) - Number(channels[0].attributes.y) <= 35);
+  assert.ok(Number(chart.attributes.height) < Number(chart.attributes.width));
+  const scroll = timelineElement(app, "timeline-scroll");
+  const axis = timelineElement(app, "timeline-pinned-axis");
+  assert.equal(axis.attributes["pointer-events"], "none");
+  assert.equal(axis.children[0].attributes.fill, "var(--panel)");
+  chart.screenMatrix = { a: .8, b: 0, c: 0, d: .8, e: 0, f: -70 };
+  scroll.scrollTop = 70; await scroll.dispatch("scroll");
+  assert.equal(axis.attributes.transform, "translate(0 87.5)");
+  assert.equal(timelineChart(app), chart);
+  const result = app.get("timeline-results"), toolbar = timelineElement(app, "timeline-toolbar");
+  const model = modelControl(app, "enabled");
+  const contents = descendants(result);
+  assert.ok(contents.indexOf(toolbar) < contents.indexOf(chart) && contents.indexOf(chart) < contents.indexOf(model));
+  assert.deepEqual(timelineElement(app, "timeline-zoom-controls").children.map((item) => item.textContent), ["−", "+", "Reset"]);
+  assert.equal(timelineButton(app, "Load visible range").hidden, true);
+  assert.equal(model.open, false);
+  assert.equal(modelCalls(app).length, 0);
+  assert.equal(modelControl(app, "connected_minutes"), undefined);
+  assert.equal(timelineElement(app, "timeline-model-layer"), undefined);
+  assert.equal(descendants(chart).filter((item) => item.tagName === "PATTERN").length, 1);
+  assert.doesNotMatch(result.textContent, /Visible viewport|Current loaded evidence page only|Drag across the plot or use/);
+
+  const disclosures = descendants(result).filter((item) => item.classList.contains("timeline-details"));
+  assert.equal(disclosures.length, 2);
+  assert.equal(descendants(result).filter((item) => item.tagName === "TABLE").length, 0);
+  await openDisclosure(disclosures[1]);
+  assert.ok(descendants(disclosures[1]).some((item) => item.tagName === "TABLE"));
+  assert.equal(descendants(disclosures[0]).some((item) => item.tagName === "TABLE"), false);
+
+  await openDisclosure(model); await settle();
+  assert.ok(modelControl(app, "connected_minutes"));
+  assert.equal(modelCalls(app).length, 8);
+  model.open = false; await model.dispatch("toggle");
+  assert.equal(timelineElement(app, "timeline-model-layer"), undefined);
+  await openDisclosure(model); await settle();
+  assert.equal(modelCalls(app).length, 8);
+});
 
 test("Community model uses complete per-channel analysis and distinct midpoint-only lanes alongside raw IRC and ticks", async () => {
   const app = createApp((target) => {
@@ -2044,10 +2372,10 @@ test("Community model uses complete per-channel analysis and distinct midpoint-o
   assert.equal(descendants(timelineChart(app)).filter((item) => item.classList.contains("timeline-inference")).length, 1);
   assert.equal(descendants(timelineChart(app)).filter((item) => item.classList.contains("timeline-community")).length, 1);
   const text = app.get("timeline-results").textContent;
-  assert.match(text, /Model estimates — uncalibrated/); assert.match(text, /Model-based, not empirically calibrated/);
+  assert.match(text, /Community model estimates/); assert.match(text, /Model-based, not empirically calibrated/);
   assert.match(text, /99% threshold is pointwise/); assert.match(text, /not certainty for a whole display cell, interval, path or broadcast/);
   assert.match(text, /Estimated absent under the model/); assert.match(text, /not a known arrival/); assert.match(text, /not a confidence interval/);
-  assert.match(text, /More receipts are retained/); assert.match(text, /processing complete/);
+  assert.match(text, /Additional Community receipts are available/); assert.match(text, /processing complete/);
   assert.doesNotMatch(text, /99% confident interval|observed absence is proven|whole.broadcast certainty/i);
 });
 
@@ -2157,13 +2485,14 @@ test("Community model assumption edits are stale until applied, accept finite fr
 });
 
 test("Community model late responses are rejected after filters, newer searches, navigation or a hidden page", async () => {
-  for (const action of ["filters", "new_search", "navigate", "hidden"]) {
+  for (const action of ["filters", "new_search", "navigate", "hidden", "result_view"]) {
     const pending = deferred(); let target;
     const app = createApp((request) => { if (request.pathname === "/api/community/presence") { target = request; return pending.promise; } });
     await searchModel(app, "sample_channel"); const signal = modelCalls(app)[0].options.signal;
     if (action === "filters") { app.get("search-channel").value = "other_channel"; await app.get("search-channel").dispatch("input"); }
     if (action === "new_search") { app.get("search-account").value = "new_account"; await app.get("search-form").dispatch("submit"); await settle(); }
     if (action === "navigate") app.navigate("health");
+    if (action === "result_view") await app.get("history-show-visits").dispatch("click");
     if (action === "hidden") app.visibility(true);
     assert.equal(signal.aborted, true, action); pending.resolve(communityModel(target)); await settle();
     if (action !== "new_search") assert.equal(modelCells(app).length, 0, action);
@@ -2181,6 +2510,8 @@ test("Community model selected-broadcast request uses the resolved half-open bou
   await settle(); app.navigate("broadcasts"); app.get("broadcasts-account").value = "sample_account";
   await app.get("broadcasts-form").dispatch("submit"); await settle();
   const open = descendants(app.get("broadcasts-results")).find((item) => item.tagName === "BUTTON" && item.textContent === "View summary / visits / events"); await open.dispatch("click"); await settle();
+  assert.equal(modelCalls(app).length, 0);
+  await openDisclosure(modelControl(app, "enabled", "broadcast-timeline")); await settle();
   assert.equal(modelCalls(app).length, 1); const target = modelCalls(app)[0].target;
   assert.equal(target.searchParams.get("broadcast_id"), "9"); assert.equal(target.searchParams.has("channel"), false); assert.equal(target.searchParams.get("from"), from); assert.equal(target.searchParams.get("to"), to);
   timelineElement(app, "timeline-model-inspector", "broadcast-timeline").focus(); await app.advance(180);
@@ -2249,7 +2580,8 @@ test("Community grouped paths preserve clipped microsecond geometry and unknown 
       const cell = painted[index], left = 180 + 790 * (value.left - from) / (to - from), right = 180 + 790 * (value.right - from) / (to - from);
       assert.ok(cell.classList.contains(original[value.index].classification));
       assert.ok(Math.abs(cell.attributes.x - left) < 1e-7); assert.ok(Math.abs(cell.attributes.width - (right - left)) < 1e-7);
-      assert.equal(cell.attributes.height, 24); assert.ok(cell.attributes.x >= 180 && cell.attributes.x + cell.attributes.width <= 970.000001);
+      assert.equal(cell.attributes.height, Number(timelineElement(app, "timeline-model-inspector").attributes.height));
+      assert.ok(cell.attributes.x >= 180 && cell.attributes.x + cell.attributes.width <= 970.000001);
     }
     return expected;
   }
@@ -2346,4 +2678,103 @@ test("Community model assumption changes reset the bounded overview cache and re
   const rows = descendants(app.get("timeline-results")).filter((item) => item.classList.contains("model-channel-status"));
   assert.equal(rows.length, 8); assert.ok(rows.every((row) => row.textContent.startsWith("a_channel_")));
   assert.equal(descendants(timelineChart(app)).filter((item) => item.classList.contains("timeline-model-inspector")).length, 8);
+});
+
+test("history is the landing page and only chart data is requested for a viewer", async () => {
+  const app = createApp(); await settle();
+  assert.equal(app.get("section-history").hidden, false);
+  assert.equal(app.get("section-channels").hidden, true);
+  assert.ok(!app.calls.some(call => call.target.pathname === "/api/storage/activity"));
+  const first = app.calls.length;
+  app.get("search-account").value = "sample_account";
+  app.get("search-channel").value = "sample_channel";
+  await app.get("search-form").dispatch("submit"); await settle();
+  const endpoints = () => app.calls.slice(first).map(call => call.target.pathname);
+  assert.deepEqual(endpoints(), ["/api/timeline", "/api/community/receipts"]);
+  assert.equal(app.get("timeline-panel").hidden, false);
+  assert.equal(app.get("events-panel").hidden, true);
+  for (const view of ["events", "timeline", "events", "context"]) {
+    await app.get("history-show-" + view).dispatch("click"); await settle();
+  }
+  assert.deepEqual(endpoints(), ["/api/timeline", "/api/community/receipts", "/api/search"]);
+  app.get("sessions-fold").open = true;
+  await app.get("sessions-fold").dispatch("toggle"); await settle();
+  assert.equal(endpoints().at(-1), "/api/channels/sample_channel/history");
+  app.get("search-account").value = "different";
+  await app.get("search-account").dispatch("input");
+  assert.equal(app.get("history-show-visits").disabled, true);
+  await app.get("search-form").dispatch("submit"); await settle();
+  assert.equal(app.get("timeline-panel").hidden, false);
+  assert.equal(app.get("search-results").textContent, "");
+  assert.equal(app.get("sessions-fold").open, false);
+});
+
+test("IRC-only channel searches open the account list and keep advanced requests idle", async () => {
+  const app = createApp(); await settle();
+  const first = app.calls.length;
+  app.get("search-channel").value = "sample_channel";
+  app.get("search-source").value = "irc";
+  await app.get("search-form").dispatch("submit"); await settle();
+  assert.deepEqual(app.calls.slice(first).map(call => call.target.pathname), ["/api/relationships"]);
+  assert.equal(app.get("history-show-timeline").hidden, true);
+  assert.equal(app.get("relationships-panel").hidden, false);
+  await app.get("history-broadcasts").dispatch("click"); await settle();
+  const search = app.calls.at(-1).target;
+  assert.equal(search.pathname, "/api/broadcasts");
+  assert.equal(search.searchParams.get("channel"), "sample_channel");
+  assert.equal(search.searchParams.get("source"), "irc");
+});
+
+test("edited history and broadcast filters cannot open details with stale logins", async () => {
+  const app = createApp(target => target.pathname === "/api/broadcasts"
+    ? { broadcasts: [{ id: 8, channel: "sample_channel", title: "Test", started_at: received, last_live_at: received }] }
+    : undefined);
+  await settle();
+  app.get("search-channel").value = "sample_channel";
+  await app.get("search-form").dispatch("submit"); await settle();
+  await app.get("history-show-context").dispatch("click");
+  app.get("search-channel").value = "other";
+  await app.get("search-channel").dispatch("input");
+  app.get("presence-at").value = "2026-10-23T12:00";
+  await app.get("presence-form").dispatch("submit"); await settle();
+  assert.ok(!app.calls.some(call => call.target.pathname === "/api/presence"));
+  await app.get("broadcasts-form").dispatch("submit"); await settle();
+  app.get("broadcasts-account").value = "other";
+  await app.get("broadcasts-account").dispatch("input");
+  const count = app.calls.length;
+  const open = descendants(app.get("broadcasts-results")).find(item => item.textContent === "View summary / visits / events" && item.tagName === "BUTTON");
+  await open.dispatch("click"); await settle();
+  assert.equal(app.calls.length, count);
+  assert.equal(app.get("broadcast-evidence").hidden, true);
+});
+
+test("Community status is visible while stored history is busy", async () => {
+  const delayed = deferred();
+  const app = createApp(target => target.pathname === "/api/status" ? delayed.promise : undefined);
+  await settle();
+  assert.equal(app.get("community-state").textContent, "Disabled");
+  assert.match(app.get("community-overview").textContent, /Latest sample/);
+  delayed.resolve({state: "collecting"}); await settle();
+});
+
+test("a failed detail tab can retry its own operation without reloading the timeline", async () => {
+  let tries = 0;
+  const app = createApp(target => target.pathname === "/api/search" && !tries++ ? new Error("Busy") : undefined);
+  await searchTimeline(app);
+  await app.get("history-show-events").dispatch("click"); await settle();
+  const retry = descendants(app.get("search-results")).find(item => item.tagName === "BUTTON" && item.textContent === "Retry");
+  await retry.dispatch("click"); await settle();
+  assert.equal(tries, 2);
+  assert.equal(app.calls.filter(item => item.target.pathname === "/api/timeline").length, 1);
+});
+
+test("channel-only searches start with accounts and offer the Community chart on demand", async () => {
+  const app = createApp(); await settle();
+  app.get("search-channel").value = "sample_channel";
+  await app.get("search-form").dispatch("submit"); await settle();
+  assert.equal(app.get("relationships-panel").hidden, false);
+  assert.ok(!app.calls.some(call => call.target.pathname === "/api/timeline"));
+  await app.get("history-show-timeline").dispatch("click"); await settle();
+  assert.ok(app.calls.some(call => call.target.pathname === "/api/timeline"));
+  assert.equal(app.get("timeline-panel").hidden, false);
 });
