@@ -1,6 +1,6 @@
 # Requirements and remaining work
 
-Updated: 2026-12-12 (Europe/Paris).
+Updated: 2026-12-15 (Europe/Paris).
 
 The owner has authorized implementation of the remaining features. The earlier review-only restriction and Astra-only allocation are superseded. Current AGENTS.md governs coordination: Sol High/XHigh handles implementation, testing, integration and delivery; Astra XHigh receives bounded complex scoping or critical analysis when justified.
 
@@ -8,7 +8,7 @@ The owner has authorized implementation of the remaining features. The earlier r
 
 The default screen should show a viewer timeline after a single search. The chart must let people expand the period beyond seven days without typing dates. Channel searches and date filters remain available. Look up visits, raw events, table pages, model estimates and diagnostics only when requested. Put Community status, current issues and per-channel timing before technical diagnostics. Keep channel management separate from history.
 
-The Broadcasts list must preserve account, channel, source, time and cursor semantics on large histories. Verify sparse and absent account lookups against unrelated rosters and old visits. Keep timeouts distinct from other storage failures. The [history guide](history.md) describes the user flow. Production rollout is separate.
+The Broadcasts list must preserve account, channel, source, time and cursor semantics on large histories. Verify sparse and absent account lookups against unrelated rosters and old visits. Keep timeouts distinct from other storage failures. The Accounts tab must serve a page and its totals within the same five-second budget, including empty pages. Retain the account, channel and observation ID range lookup for each visit. The [history guide](history.md) describes the user flow. Production rollout is separate.
 
 ## Flexible observation timeline
 

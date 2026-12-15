@@ -266,18 +266,33 @@ async fn broadcast_search_timeout_has_a_retryable_response() {
         })
         .await
         .unwrap();
-    let uri = "/api/broadcasts?account=absent";
-    store.expire_next_query_for_test();
-    let response = metadata
-        .router()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+    store
+        .call_write(Operation::MetadataWrite, |conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+                 INSERT INTO community_members(sample_id,channel,account,roles)
+                 SELECT 2,'room','extra'||i,32 FROM n;",
+            )?;
+            Ok(())
+        })
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await.unwrap()).unwrap();
-    assert_eq!(body["error"]["code"], "metadata_query_timeout");
-    assert!(broadcast_ids(&get(&metadata, uri).await).is_empty());
+    for uri in [
+        "/api/broadcasts?account=absent",
+        "/api/broadcasts/1/accounts",
+    ] {
+        store.expire_next_query_for_test();
+        let response = metadata
+            .router()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "metadata_query_timeout");
+    }
+    assert!(broadcast_ids(&get(&metadata, "/api/broadcasts?account=absent").await).is_empty());
 }
 
 #[tokio::test]
@@ -402,6 +417,7 @@ async fn combined_accounts_keep_irc_counts_and_receipt_timestamps_independent() 
             &format!("/api/broadcasts/1/accounts?limit=2&offset={offset}"),
         )
         .await;
+        assert_eq!(page["summary"], all["summary"]);
         paged.extend(
             page["accounts"]
                 .as_array()
@@ -419,6 +435,15 @@ async fn combined_accounts_keep_irc_counts_and_receipt_timestamps_independent() 
             }
         );
     }
+    let past = get(&metadata, "/api/broadcasts/1/accounts?offset=5").await;
+    assert_eq!(past["accounts"], json!([]));
+    assert_eq!(past["summary"], all["summary"]);
+    assert_eq!(past["has_more"], false);
+    assert!(past["next_offset"].is_null());
+    let empty = get(&metadata, "/api/broadcasts/4/accounts").await;
+    assert_eq!(empty["accounts"], json!([]));
+    assert_eq!(empty["summary"]["account_count"], 0);
+    assert_eq!(empty["summary"]["community_receipt_count"], 0);
     assert_eq!(paged, ["both", "cm_only", "irc_only", "last_edge", "prior"]);
 }
 
@@ -449,4 +474,31 @@ async fn broadcast_routes_reject_unknown_source_and_preserve_missing_broadcast_s
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn broadcast_accounts_probes_visits_by_account_channel_and_id() {
+    let (_directory, store, _metadata) = fixture().await;
+    store
+        .call_read(Operation::Query, |conn| {
+            let sql = broadcast_account_sql(EvidenceSource::All);
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let plan = statement
+                .query_map(
+                    params![1, None::<String>, None::<String>, None::<String>, 50, 0],
+                    |r| r.get::<_, String>(3),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let probes = plan
+                .iter()
+                .filter(|line| line.contains("observations_account_channel_id"))
+                .count();
+            assert_eq!(probes, 3, "{plan:?}");
+            assert!(plan
+                .iter()
+                .all(|line| !line.contains("observations_channel_utc")));
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
