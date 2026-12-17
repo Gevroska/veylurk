@@ -2779,6 +2779,16 @@ test("channel-only searches start with accounts and offer the Community chart on
   assert.equal(app.get("timeline-panel").hidden, false);
 });
 
+
+test("temporary integrity outage shows the automatic retry and keeps manual Resume disabled", async () => {
+  const status = communityState({ state: "integrity_cooldown", paused: false, last_error: "integrity_unavailable", next_due_at_utc: "2026-12-18T02:00:00Z" });
+  const app = createApp((target) => target.pathname === "/api/community/status" ? status : undefined);
+  await settle();
+  assert.match(app.get("community-state").textContent, /automatic retry scheduled/);
+  assert.match(app.get("community-status").textContent, /integrity service temporarily unavailable/);
+  assert.equal(app.get("community-resume").disabled, true);
+});
+
 test("Community distinguishes explicit integrity errors from auxiliary matches without rendering raw data", async () => {
   const state = (signal) => communityState({ paused: true, last_error: "integrity_denied", primary_failure: { code: "integrity_denied", stage: "sampling", integrity_signal: signal } });
   let status = state("explicit_failure");

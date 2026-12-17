@@ -116,6 +116,7 @@ pub enum Failure {
     HttpError,
     RateLimited,
     IntegrityDenied,
+    IntegrityUnavailable,
     AuthenticationDenied,
     ChallengeDenied,
     SourceErrors,
@@ -139,6 +140,7 @@ impl Failure {
             Self::HttpError => "http_error",
             Self::RateLimited => "rate_limited",
             Self::IntegrityDenied => "integrity_denied",
+            Self::IntegrityUnavailable => "integrity_unavailable",
             Self::AuthenticationDenied => "authentication_denied",
             Self::ChallengeDenied => "challenge_denied",
             Self::SourceErrors => "source_errors",
@@ -257,8 +259,94 @@ fn integrity_signal(error: &Value) -> IntegritySignal {
     }
 }
 
+// A mention of integrity alone gives no permission to retry. Accept only a
+// single, explicitly temporary service error or an affirmative retry flag.
+// Unknown fields in the error metadata may carry a challenge or retry policy.
+fn temporary_integrity_error(error: &Value) -> bool {
+    let Some(fields) = error.as_object() else {
+        return false;
+    };
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "message" | "extensions" | "locations" | "path" | "code"
+        )
+    }) {
+        return false;
+    }
+    let Some(ext) = error.get("extensions").and_then(Value::as_object) else {
+        return false;
+    };
+    if ext
+        .keys()
+        .any(|key| !matches!(key.as_str(), "code" | "retryable" | "status" | "httpStatus"))
+        || ext
+            .get("retryable")
+            .is_some_and(|v| v.as_bool() != Some(true))
+        || ["status", "httpStatus"]
+            .iter()
+            .any(|key| ext.get(*key).is_some_and(|v| v.as_u64() != Some(503)))
+    {
+        return false;
+    }
+    let normalize = |text: &str| {
+        text.trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .replace([' ', '-'], "_")
+    };
+    let Some(raw) = ext
+        .get("code")
+        .or_else(|| error.get("code"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let code = normalize(raw);
+    if fields.get("code").is_some_and(|v| v.as_str() != Some(raw))
+        || fields.get("message").is_some_and(|v| !v.is_string())
+    {
+        return false;
+    }
+    let message = normalize(
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let outage = |s: &str| {
+        matches!(
+            s,
+            "integrity_service_unavailable"
+                | "integrity_temporarily_unavailable"
+                | "integrity_service_temporarily_unavailable"
+                | "integrity_check_temporarily_unavailable"
+        )
+    };
+    let retryable = ext.get("retryable").and_then(Value::as_bool) == Some(true);
+    let temporary = outage(&code)
+        || (code == "service_unavailable" && outage(&message))
+        || (retryable
+            && matches!(
+                code.as_str(),
+                "integrity_denied" | "integrity_error" | "integrity"
+            ));
+    temporary
+        && (message.is_empty()
+            || outage(&message)
+            || matches!(
+                message.as_str(),
+                "service_unavailable" | "temporarily_unavailable" | "please_try_again_later"
+            ))
+}
+
 /// Keep the same conservative stop even when only an auxiliary field matched.
 fn source_error(errors: &[Value], signal: &mut Option<IntegritySignal>) -> Failure {
+    if let [error] = errors {
+        if temporary_integrity_error(error) {
+            return Failure::IntegrityUnavailable;
+        }
+    }
     for error in errors {
         let text = error.to_string().to_ascii_lowercase();
         if text.contains("integrity") {
@@ -621,6 +709,38 @@ mod tests {
             assert!(parse_response_detail(&body, &request(), 403, &mut signal).is_err());
             assert_eq!(signal, None);
         }
+    }
+
+    #[test]
+    fn only_explicitly_transient_integrity_errors_are_retryable() {
+        let parse = |errors: Value, status| {
+            let body = serde_json::to_vec(&json!([{}, {"errors":errors}])).unwrap();
+            parse_response(&body, &request(), status).unwrap_err()
+        };
+        let retry = json!({"extensions":{"code":"integrity_denied","retryable":true}});
+        let outage = json!({"message":"Integrity service temporarily unavailable.", "extensions":{"code":"SERVICE_UNAVAILABLE","status":503}});
+        for error in [&retry, &outage] {
+            let failure = parse(json!([error]), 200);
+            assert_eq!(failure, Failure::IntegrityUnavailable);
+            assert!(!failure.is_denial());
+            for status in [401, 403, 429] {
+                assert!(parse(json!([error]), status).is_denial());
+            }
+        }
+        for error in [
+            json!({"extensions":{"code":"integrity_denied"}}),
+            json!({"extensions":{"code":"integrity_denied","retryable":"true"}}),
+            json!({"extensions":{"code":"integrity_failed","retryable":true}}),
+            json!({"extensions":{"code":"integrity_service_unavailable","retryable":false}}),
+            json!({"extensions":{"code":"integrity_service_unavailable","status":403}}),
+            json!({"extensions":{"code":"integrity_service_unavailable","challenge":true}}),
+            json!({"extensions":{"code":"integrity_service_unavailable"},"message":"Login required"}),
+            json!({"message":"IntegrityFailed","extensions":{"code":"integrity_denied","retryable":true}}),
+            json!({"path":["integrity"],"extensions":{"code":"SERVICE_UNAVAILABLE"}}),
+        ] {
+            assert_eq!(parse(json!([error]), 200), Failure::IntegrityDenied);
+        }
+        assert!(parse(json!([outage,{"message":"captcha"}]), 200).is_denial());
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub enum CommunityFailureCode {
     AmbiguousSource,
     BatchMismatch,
     SourceErrors,
+    IntegrityUnavailable,
     MissingChatters,
     InvalidShape,
     MemberLimit,
@@ -166,6 +167,7 @@ impl CommunityFailureCode {
             Self::AmbiguousSource => "ambiguous_source",
             Self::BatchMismatch => "batch_mismatch",
             Self::SourceErrors => "source_errors",
+            Self::IntegrityUnavailable => "integrity_unavailable",
             Self::MissingChatters => "missing_chatters",
             Self::InvalidShape => "invalid_shape",
             Self::MemberLimit => "member_limit",
@@ -628,6 +630,30 @@ fn stamp(value: &str) -> Result<String, StoreError> {
 }
 
 impl Store {
+    /// Restore the cooldown from committed attempts only. Never reinterpret
+    /// historical integrity denials or change the owner's durable pause.
+    pub(crate) async fn community_outage_tail(&self) -> Result<Option<(String, u32)>, StoreError> {
+        self.call_read(Operation::Query, |conn| {
+            let mut query = conn.prepare(
+                "SELECT outcome, failure_code, completed_at_utc FROM community_samples ORDER BY id DESC LIMIT 4"
+            )?;
+            let mut rows = query.query([])?;
+            let mut latest = None;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, String>(0)? != "failed" ||
+                    row.get::<_, Option<String>>(1)?.as_deref() != Some(CommunityFailureCode::IntegrityUnavailable.code()) {
+                    break;
+                }
+                if latest.is_none() {
+                    latest = Some(row.get::<_, String>(2)?);
+                }
+                count += 1;
+            }
+            Ok(latest.map(|at| (at, count)))
+        }).await
+    }
+
     pub async fn community_pause(&self) -> Result<Option<CommunityPauseReason>, StoreError> {
         self.call_read(Operation::Query, |conn| read_community_pause(conn))
             .await

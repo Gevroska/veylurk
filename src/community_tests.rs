@@ -2,6 +2,86 @@ use super::*;
 use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn transient_integrity_outage_waits_across_rooms_and_restart_then_recovers() {
+    let (dir, store, mut runner) = pending_fixture().await;
+    runner.settings.enabled = true;
+    runner.sync_channels(&["example".into(), "second".into()]);
+    runner
+        .event(HostEvent::SampleCompleted {
+            job_id: 1,
+            channel: "example".into(),
+            outcome: Err(community_source::host::SourceFailure {
+                code: "integrity_unavailable",
+                pauses_community: false,
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.community_pause().await.unwrap(), None);
+    assert!(!runner.paused);
+    assert_eq!(runner.integrity_outages, 1);
+    runner.refresh_status().await;
+    {
+        let status = runner.service.status.read().await;
+        assert_eq!(status.state, "integrity_cooldown");
+        assert!(status.next_due_at_utc.is_some());
+    }
+    runner.step().await.unwrap();
+    assert_eq!(runner.host_start_attempts, 0);
+    let (_, mut restored) = Community::initialize(store.clone(), dir.path().join("profile"))
+        .await
+        .unwrap();
+    restored.settings.enabled = true;
+    restored.sync_channels(&["example".into(), "second".into()]);
+    assert_eq!(restored.integrity_outages, 1);
+    assert!(restored.next_start > Instant::now() + Duration::from_secs(840));
+    restored.step().await.unwrap();
+    assert_eq!(restored.host_start_attempts, 0);
+    restored.next_start = Instant::now();
+    restored.step().await.unwrap();
+    assert_eq!(restored.host_start_attempts, 1);
+    runner.job_id = 1;
+    runner.next_start = Instant::now();
+    assert!(runner.prepare_sample("second".into()).await.unwrap());
+    let mut sample = source_sample();
+    sample.received_at_unix_ms = Utc::now().timestamp_millis();
+    runner.finish_success(sample).await.unwrap();
+    assert_eq!(runner.integrity_outages, 0);
+    assert_eq!(store.community_outage_tail().await.unwrap(), None);
+    assert_eq!(runner.service.status.read().await.last_error, None);
+}
+
+#[tokio::test]
+async fn integrity_cooldown_never_clears_a_durable_denial() {
+    let (dir, store, mut runner) = pending_fixture().await;
+    runner
+        .finish_failure(CommunityFailureCode::IntegrityUnavailable, false)
+        .await
+        .unwrap();
+    runner.pause_source("integrity_denied").await.unwrap();
+    let (_, mut restored) = Community::initialize(store.clone(), dir.path().join("profile"))
+        .await
+        .unwrap();
+    restored.settings.enabled = true;
+    restored.sync_channels(&["example".into()]);
+    restored.next_start = Instant::now();
+    restored.step().await.unwrap();
+    assert_eq!(restored.host_start_attempts, 0);
+    assert_eq!(
+        store.community_pause().await.unwrap(),
+        Some(CommunityPauseReason::IntegrityDenied)
+    );
+}
+
+#[test]
+fn integrity_outage_delays_are_bounded() {
+    assert_eq!(
+        [1, 2, 3, 4, 5, u32::MAX].map(|n| integrity_outage_delay(n).as_secs()),
+        [900, 1800, 3600, 7200, 7200, 7200]
+    );
+}
+
 #[test]
 fn coordinator_keeps_the_worker_terminal_consumer_alive_beyond_all_worker_exit_barriers() {
     let budget = community_source::host::MAX_WORKER_RETIREMENT;
