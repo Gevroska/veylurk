@@ -164,6 +164,7 @@ struct Pending {
     channel: String,
     started: Instant,
     cancelled: bool,
+    source_failure: Option<CommunityFailureCode>,
     started_at_utc: String,
 }
 struct Schedule {
@@ -172,7 +173,7 @@ struct Schedule {
     last_attempt: Option<Instant>,
     counts: Option<SampleCounts>,
     failures: u32,
-    last_received: Option<Instant>,
+    last_receipt_ms: Option<i64>,
     last_received_at_utc: Option<String>,
     achieved_interval_seconds: Option<f64>,
 }
@@ -197,7 +198,7 @@ impl Schedule {
             last_attempt: None,
             counts: None,
             failures: 0,
-            last_received: None,
+            last_receipt_ms: None,
             last_received_at_utc: None,
             achieved_interval_seconds: None,
         }
@@ -441,15 +442,21 @@ impl Coordinator {
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = async {
+            // A watch receiver marks updates seen when changed() completes.
+            // Reconcile on that wake or on changes racing a different wake.
+            let mut reconcile = true;
             loop {
                 if *shutdown.borrow() { break; }
-                self.sync_channels(&selected.borrow_and_update());
+                if reconcile || selected.has_changed().unwrap_or(false) {
+                    self.sync_channels(&selected.borrow_and_update());
+                    reconcile = false;
+                }
                 self.events().await?;
                 self.step().await?;
                 self.refresh_status().await;
                 tokio::select! {
                     _ = timer.tick() => {},
-                    changed = selected.changed() => { if changed.is_err() { break; } },
+                    changed = selected.changed() => { if changed.is_err() { break; } reconcile = true; },
                     changed = shutdown.changed() => { if changed.is_err() { break; } },
                     command = self.commands.recv() => {
                         let Some((command, reply)) = command else { break; };
@@ -815,6 +822,7 @@ impl Coordinator {
             channel: channel.clone(),
             started: now,
             cancelled: false,
+            source_failure: None,
             started_at_utc,
         });
         if self.stopping() {
@@ -903,6 +911,16 @@ impl Coordinator {
         }
         let mut status = self.service.status.write().await;
         if let Some(incoming) = report.primary_failure {
+            // A worker can exit after publishing the cause but before completing
+            // the sample. Bind that evidence to this job only.
+            if let Some(job) = &mut self.pending {
+                if incoming.job_id == Some(job.job_id)
+                    && community_source::host::is_source_denial(incoming.code)
+                {
+                    job.source_failure
+                        .get_or_insert(failure_code(incoming.code));
+                }
+            }
             let protected = self
                 .persisted_pause
                 .is_some_and(|reason| reason != CommunityPauseReason::CleanupUnconfirmed);
@@ -1118,7 +1136,8 @@ impl Coordinator {
         let Some(pending) = self.pending.as_ref() else {
             return Err(StoreError::Invalid);
         };
-        let received_at_utc = chrono::DateTime::from_timestamp_millis(sample.received_at_unix_ms)
+        let receipt_ms = sample.received_at_unix_ms;
+        let received_at_utc = chrono::DateTime::from_timestamp_millis(receipt_ms)
             .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true));
         let count = sample.members.len();
         let counts = SampleCounts {
@@ -1170,10 +1189,13 @@ impl Coordinator {
         status.last_error = self.persisted_pause.map(|reason| reason.code());
         if let Some(schedule) = self.schedule.get_mut(&pending.channel) {
             let now = Instant::now();
+            // Measure receipts, independently of queueing and SQLite commit latency.
             status.achieved_interval_seconds = schedule
-                .last_received
-                .map(|last| now.duration_since(last).as_secs_f64());
-            schedule.last_received = Some(now);
+                .last_receipt_ms
+                .replace(receipt_ms)
+                .and_then(|last| receipt_ms.checked_sub(last))
+                .filter(|delta| *delta >= 0)
+                .map(|delta| delta as f64 / 1000.0);
             schedule.last_received_at_utc = received_at_utc;
             schedule.achieved_interval_seconds = status.achieved_interval_seconds;
             schedule.counts = Some(counts);
@@ -1202,7 +1224,11 @@ impl Coordinator {
         } else {
             CommunityCompletion::Failed {
                 completed_at_utc,
-                code,
+                code: if code == CommunityFailureCode::HostFailure {
+                    pending.source_failure.unwrap_or(code)
+                } else {
+                    code
+                },
             }
         };
         self.service
@@ -1496,6 +1522,11 @@ fn failure_code(code: &str) -> CommunityFailureCode {
         "http_error" => CommunityFailureCode::HttpError,
         "request_size_limit" => CommunityFailureCode::RequestSizeLimit,
         "response_size_limit" => CommunityFailureCode::ResponseSizeLimit,
+        "request_stream_unavailable" => CommunityFailureCode::RequestStreamUnavailable,
+        "response_stream_unavailable" => CommunityFailureCode::ResponseStreamUnavailable,
+        "batch_limit" => CommunityFailureCode::BatchLimit,
+        "batch_mismatch" => CommunityFailureCode::BatchMismatch,
+        "invalid_shape" => CommunityFailureCode::InvalidShape,
         "invalid_json" => CommunityFailureCode::InvalidJson,
         "ambiguous_source" => CommunityFailureCode::AmbiguousSource,
         "source_errors" => CommunityFailureCode::SourceErrors,

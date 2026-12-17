@@ -180,6 +180,7 @@ pub(super) async fn pending_fixture() -> (tempfile::TempDir, Store, Coordinator)
         channel: "example".into(),
         started: Instant::now(),
         cancelled: false,
+        source_failure: None,
         started_at_utc: "1970-01-01T00:00:00.000Z".into(),
     });
     (directory, store, runner)
@@ -2130,4 +2131,84 @@ async fn integrity_evidence_supersedes_stale_navigation_and_survives_worker_fail
         failure.integrity_signal,
         Some(community_source::IntegritySignal::ExplicitFailure)
     );
+}
+
+#[tokio::test]
+async fn only_the_matching_denial_survives_a_worker_crash_in_sqlite() {
+    for (job_id, expected) in [
+        (Some(1), "integrity_denied"),
+        (Some(2), "host_failure"),
+        (None, "host_failure"),
+    ] {
+        let (_directory, store, mut runner) = pending_fixture().await;
+        let mut primary = primary_fixture("integrity_denied", 1);
+        primary.job_id = job_id;
+        runner
+            .record_fault(FaultReport {
+                primary_failure: Some(primary),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        runner
+            .event(HostEvent::Stopped {
+                cleanup_confirmed: false,
+                diagnostics: worker_fault(true),
+            })
+            .await
+            .unwrap();
+        let code: String = store
+            .call_write(crate::diagnostics::Operation::CommunityAppend, |conn| {
+                Ok(conn.query_row(
+                    "SELECT failure_code FROM community_samples WHERE job_id=1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(code, expected);
+        assert!(runner.paused);
+        assert!(runner.recovery_retry_at.is_none());
+    }
+}
+
+#[tokio::test]
+async fn observed_interval_uses_receipts_and_rejects_backwards_clock_steps() {
+    for (previous, expected) in [(100, Some(1.25)), (2000, None)] {
+        let (_directory, _store, mut runner) = pending_fixture().await;
+        runner.schedule.get_mut("example").unwrap().last_receipt_ms = Some(previous);
+        let mut sample = source_sample();
+        sample.received_at_unix_ms = 1350;
+        runner.finish_success(sample).await.unwrap();
+        assert!(runner.pending.is_none());
+        assert_eq!(
+            runner.schedule["example"].achieved_interval_seconds,
+            expected
+        );
+        assert_eq!(
+            runner.service.status.read().await.achieved_interval_seconds,
+            expected
+        );
+    }
+}
+
+#[test]
+fn parser_failures_keep_their_specific_storage_codes() {
+    use community_source::Failure;
+    for (source, stored) in [
+        (
+            Failure::RequestReadFailed,
+            CommunityFailureCode::RequestStreamUnavailable,
+        ),
+        (
+            Failure::ResponseReadFailed,
+            CommunityFailureCode::ResponseStreamUnavailable,
+        ),
+        (Failure::BatchLimit, CommunityFailureCode::BatchLimit),
+        (Failure::BatchMismatch, CommunityFailureCode::BatchMismatch),
+        (Failure::InvalidShape, CommunityFailureCode::InvalidShape),
+    ] {
+        assert_eq!(failure_code(source.code()), stored);
+    }
 }
