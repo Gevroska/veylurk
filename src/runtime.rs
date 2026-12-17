@@ -104,7 +104,11 @@ impl Runtime {
             }
             let requested = enabled.borrow_and_update().clone();
             let mode = *modes.borrow_and_update();
-            let states = metadata.channel_states().await.unwrap_or_default();
+            let states = if mode == CollectionMode::All || requested.is_empty() {
+                Vec::new()
+            } else {
+                metadata.channel_states().await.unwrap_or_default()
+            };
             let effective = select_channels(
                 requested,
                 mode,

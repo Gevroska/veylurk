@@ -299,8 +299,16 @@ impl Membership {
 
     fn apply_line(&mut self, line: &str) -> Result<Option<String>, IrcError> {
         let message = parse(line)?;
+        self.apply_message(&message, &message.command.to_ascii_uppercase())
+    }
+
+    fn apply_message(
+        &mut self,
+        message: &IrcMessage<'_>,
+        command: &str,
+    ) -> Result<Option<String>, IrcError> {
         let params = &message.params;
-        match message.command.to_ascii_uppercase().as_str() {
+        match command {
             "PING" => {
                 if params.len() != 1
                     || params[0].len() > 256
@@ -707,6 +715,42 @@ pub(crate) async fn stream_dynamic_configured(
     .await
 }
 
+const IRC_SILENCE_LIMIT: Duration = Duration::from_secs(360);
+
+// A fully joined connection only needs a timer for silence. Socket traffic,
+// selection changes and shutdown wake the loop independently.
+fn room_deadline(
+    desired: &[String],
+    joined: &[String],
+    retries: &BTreeMap<String, Instant>,
+    names: &BTreeMap<String, Instant>,
+    next_join: Instant,
+    silence: Instant,
+) -> Instant {
+    let deadline = names
+        .values()
+        .copied()
+        .min()
+        .unwrap_or(silence)
+        .min(silence);
+    if desired.len() == joined.len() || next_join >= deadline {
+        return deadline;
+    }
+    desired
+        .iter()
+        .filter(|channel| !joined.contains(channel))
+        .map(|channel| {
+            retries
+                .get(channel)
+                .copied()
+                .unwrap_or(next_join)
+                .max(next_join)
+        })
+        .min()
+        .unwrap_or(deadline)
+        .min(deadline)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_managed(
     channels: Vec<String>,
@@ -784,10 +828,13 @@ async fn stream_managed(
         let mut attempts=BTreeMap::<String,u32>::new();
         let mut buffer=LineBuffer::default();
         let mut last_received=Instant::now();
-        let mut heartbeat=tokio::time::interval(Duration::from_millis(100));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if *stop.borrow() { return Ok(()); }
+            let deadline = if registered {
+                room_deadline(&desired, &joined, &retry_at, &names_deadlines, next_join, last_received + IRC_SILENCE_LIMIT)
+            } else {
+                registration_deadline
+            };
             tokio::select! {
                 _=stop.changed()=>return Ok(()),
                 update=async {match &mut changes {Some(receiver)=>receiver.changed().await,None=>std::future::pending().await}}=> {
@@ -810,11 +857,11 @@ async fn stream_managed(
                     state.rooms.retain(|channel,_|desired.contains(channel));
                     for channel in &desired {state.rooms.entry(channel.clone()).or_default();}
                 }
-                _=heartbeat.tick()=> {
+                _=tokio::time::sleep_until(deadline)=> {
                     let now=Instant::now();
                     let decision_at=crate::store::now();
                     if !registered && now>=registration_deadline { return Err(IrcError::Timeout); }
-                    if now.duration_since(last_received)>Duration::from_secs(360) { return Err(IrcError::Timeout); }
+                    if now.duration_since(last_received)>=IRC_SILENCE_LIMIT { return Err(IrcError::Timeout); }
                     let unavailable=names_deadlines.iter().filter(|(_,deadline)|now>=**deadline).map(|(channel,_)|channel.clone()).collect::<Vec<_>>();
                     for channel in unavailable {
                         names_deadlines.remove(&channel);
@@ -853,7 +900,8 @@ async fn stream_managed(
                                 let own_part=incoming.command.eq_ignore_ascii_case("PART")&&user(incoming.prefix)?==guest;
                                 // Once a room is removed, late buffered room messages cannot be
                                 // assigned to another room or reopen its closed evidence session.
-                                let incoming_room=match incoming.command.to_ascii_uppercase().as_str() {
+                                let command = incoming.command.to_ascii_uppercase();
+                                let incoming_room=match command.as_str() {
                                     "353"=>incoming.params.get(2),
                                     "366"=>incoming.params.get(1),
                                     "JOIN"|"PART"=>incoming.params.first(),
@@ -879,7 +927,7 @@ async fn stream_managed(
                                     }
                                     continue;
                                 }
-                                if let Some(reply)=state.line(&line)? {
+                                if let Some(reply)=state.apply_message(&incoming, &command)? {
                                     timeout(Duration::from_secs(5),socket.send(Message::text(reply))).await.map_err(|_|IrcError::Timeout)?.map_err(|_|IrcError::Transport)?;
                                 }
                                 if state.ready_to_join() {
@@ -887,10 +935,10 @@ async fn stream_managed(
                                     registered=true;
                                     deliver_at!(StreamEvent::Connected, &received_at);
                                 }
-                                let message=parse(&line)?;
+                                let message = incoming;
                                 let mut observed=Vec::new();
-                                let stamp=received_at.clone();
-                                match message.command.to_ascii_uppercase().as_str() {
+                                let stamp=&received_at;
+                                match command.as_str() {
                                     "353"=> {
                                         let channel=login(message.params[2].trim_start_matches('#')).ok_or(IrcError::Protocol)?;
                                         if !joined.contains(&channel) { return Err(IrcError::Protocol); }
@@ -913,19 +961,24 @@ async fn stream_managed(
                                         if !joined.contains(&channel) { return Err(IrcError::Protocol); }
                                         names_deadlines.remove(&channel);
                                         retry_at.remove(&channel);attempts.remove(&channel);
-                                        observed=vec![crate::store::NewObservation{channel:channel.clone(),account:None,kind:"names_end".into(),received_at:stamp}];
+                                        observed=vec![crate::store::NewObservation{channel:channel.clone(),account:None,kind:"names_end".into(),received_at:stamp.clone()}];
                                         if ready.insert(channel.clone()) { deliver_at!(StreamEvent::RoomReady(channel), &received_at); }
                                     }
                                     "JOIN"|"PART"=> {
                                         let channel=login(message.params[0].trim_start_matches('#')).ok_or(IrcError::Protocol)?;
                                         if !joined.contains(&channel) { return Err(IrcError::Protocol); }
                                         let account=user(message.prefix)?;
-                                        if account!=guest { observed=vec![crate::store::NewObservation{channel,account:Some(account),kind:message.command.to_ascii_lowercase(),received_at:stamp}]; }
+                                        if account!=guest { observed=vec![crate::store::NewObservation{channel,account:Some(account),kind:message.command.to_ascii_lowercase(),received_at:stamp.clone()}]; }
                                     }
                                     _=>{}
                                 }
                                 // The continuous path retains received evidence, not a guessed roster.
-                                for room in state.rooms.values_mut() { room.accounts.clear(); room.departed.clear(); room.joins=0; room.parts=0; }
+                                if let Some(room) = incoming_room.as_ref().and_then(|channel| state.rooms.get_mut(channel)) {
+                                    room.accounts.clear();
+                                    room.departed.clear();
+                                    room.joins = 0;
+                                    room.parts = 0;
+                                }
                                 if !observed.is_empty() { deliver!(StreamEvent::Observations(observed)); }
                             }
                         }
@@ -1113,6 +1166,44 @@ async fn observe_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_chat_waits_for_silence_and_pending_rooms_respect_pacing() {
+        let now = Instant::now();
+        let silence = now + IRC_SILENCE_LIMIT;
+        let pacing = now + Duration::from_secs(6);
+        let retry = now + Duration::from_secs(30);
+        let names = now + Duration::from_secs(12);
+        let rooms: Vec<_> = (0..50).map(|i| format!("room{i}")).collect();
+        let mut retries = BTreeMap::new();
+        let mut waiting = BTreeMap::new();
+        assert_eq!(
+            room_deadline(&rooms, &rooms, &retries, &waiting, pacing, silence),
+            silence
+        );
+        assert_eq!(
+            room_deadline(&rooms, &rooms[..49], &retries, &waiting, pacing, silence),
+            pacing
+        );
+        retries.insert(rooms[49].clone(), retry);
+        assert_eq!(
+            room_deadline(&rooms, &rooms[..49], &retries, &waiting, pacing, silence),
+            retry
+        );
+        waiting.insert(rooms[1].clone(), names);
+        assert_eq!(
+            room_deadline(&rooms, &rooms[..49], &retries, &waiting, pacing, silence),
+            names
+        );
+        assert_eq!(
+            room_deadline(&rooms, &rooms, &retries, &waiting, pacing, silence),
+            names
+        );
+        assert_eq!(
+            room_deadline(&rooms, &rooms[..48], &retries, &waiting, pacing, silence),
+            pacing
+        );
+    }
 
     fn receipt_rows(start: usize, count: usize) -> Vec<crate::store::NewObservation> {
         (start..start + count)
