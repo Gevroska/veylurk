@@ -1007,15 +1007,31 @@ mod tests {
         fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     }
 
-    fn fixture_path() -> PathBuf {
-        std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
+    fn fixture_for(test_binary: &std::path::Path) -> PathBuf {
+        // Cargo can put unit tests in deps/ or build/<crate>/<hash>/out/.
+        // The separately built example stays under the same profile.
+        test_binary
+            .ancestors()
+            .find(|dir| dir.ends_with("deps") || dir.ends_with("build"))
+            .and_then(std::path::Path::parent)
+            .expect("expected a Cargo test executable")
             .join("examples")
             .join("community-worker-fixture.exe")
+    }
+
+    fn fixture_path() -> PathBuf {
+        fixture_for(&std::env::current_exe().unwrap())
+    }
+
+    #[test]
+    fn offline_fixture_stays_in_the_test_profile_across_cargo_layouts() {
+        let root = PathBuf::from("build/custom-target/debug");
+        for relative in ["deps/test.exe", "build/community-source/hash/out/test.exe"] {
+            assert_eq!(
+                fixture_for(&root.join(relative)),
+                root.join("examples/community-worker-fixture.exe")
+            );
+        }
     }
 
     fn fixture(mode: &str) -> OwnedWorker {
