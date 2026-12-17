@@ -1610,6 +1610,7 @@ async fn cleanup_terminal_cannot_erase_primary_source_failure_diagnostics() {
             response_pending: false,
             trigger_pending: false,
             navigation_failure: None,
+            integrity_signal: None,
         }),
         cleanup_diagnostics: Some(CleanupDiagnostics {
             controller_epoch: 7,
@@ -1966,6 +1967,7 @@ fn primary_fixture(code: &'static str, observed_at_unix_ms: i64) -> PrimaryFailu
         response_pending: false,
         trigger_pending: false,
         navigation_failure: None,
+        integrity_signal: None,
     }
 }
 
@@ -2094,4 +2096,38 @@ async fn confirmed_retirement_and_recovered_sample_keep_raw_diagnostics_without_
         .unwrap();
     assert_eq!(store.community_pause().await.unwrap(), None);
     assert!(!runner.paused);
+}
+
+#[tokio::test]
+async fn integrity_evidence_supersedes_stale_navigation_and_survives_worker_failure() {
+    let (_directory, store, mut runner) = pending_fixture().await;
+    let mut denial = primary_fixture("integrity_denied", 2);
+    denial.integrity_signal = Some(community_source::IntegritySignal::ExplicitFailure);
+    runner.service.status.write().await.primary_failure =
+        Some(primary_fixture("navigation_failed", 1));
+    runner
+        .record_fault(FaultReport {
+            primary_failure: Some(denial),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    runner
+        .record_fault(FaultReport {
+            primary_failure: Some(primary_fixture("worker_failed", 3)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.community_pause().await.unwrap(),
+        Some(CommunityPauseReason::IntegrityDenied)
+    );
+    let status = runner.service.status.read().await;
+    let failure = status.primary_failure.as_ref().unwrap();
+    assert_eq!(failure.code, "integrity_denied");
+    assert_eq!(
+        failure.integrity_signal,
+        Some(community_source::IntegritySignal::ExplicitFailure)
+    );
 }

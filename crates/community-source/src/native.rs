@@ -6,7 +6,7 @@ use crate::host::{
     SourceFailure, SourceSample, Status, WindowDismissal, RECYCLE_NAVIGATIONS,
 };
 use crate::{
-    channel_login, parse_response,
+    channel_login, parse_response_detail,
     sampling::{self, BodyRequest, Config, RunEvidence, Schedule, Tracker},
     Evidence, Failure, SourcePage, MAX_SAMPLES,
 };
@@ -214,6 +214,7 @@ struct State {
     trigger_deadline: Option<sampling::TriggerDeadline>,
     controller_epoch: u64,
     recycling_at: Option<Instant>,
+    detach_pending: bool,
     initializing_at: Option<Instant>,
     login_failure_reported: bool,
 }
@@ -501,6 +502,7 @@ impl App {
                 response_pending: state.pending,
                 trigger_pending: state.trigger_pending,
                 navigation_failure: Some(failure),
+                integrity_signal: None,
             });
         }
         // A failed/cancelled sign-in navigation may accompany a normal client
@@ -559,6 +561,15 @@ impl App {
     }
 
     fn service_failure(&self, code: &'static str, pauses_community: bool) {
+        self.service_failure_detail(code, pauses_community, None);
+    }
+
+    fn service_failure_detail(
+        &self,
+        code: &'static str,
+        pauses_community: bool,
+        integrity_signal: Option<crate::IntegritySignal>,
+    ) {
         let Some(service) = &self.service else {
             return;
         };
@@ -606,6 +617,7 @@ impl App {
                     response_pending: state.pending,
                     trigger_pending: state.trigger_pending,
                     navigation_failure: None,
+                    integrity_signal,
                 }),
                 host_termination: state.fault.host_termination.clone(),
                 window_dismissal: state.fault.window_dismissal.clone(),
@@ -663,7 +675,6 @@ impl App {
         }
         self.hide_service_window();
         self.cancel_round();
-        self.disable_network();
         {
             let mut state = self.state.borrow_mut();
             if state.browser.retire() {
@@ -679,10 +690,24 @@ impl App {
             state.phase = BrowserPhase::Retiring;
             state.auto_stage = None;
         }
-        self.detach_engine();
+        self.request_detach();
     }
 
-    fn detach_engine(&self) {
+    // Invalidate callbacks immediately, but do not release the WebView2 objects
+    // from the callback that delivered a response or navigation error. The outer
+    // message pump drains this once, even if shutdown overtakes recycling.
+    fn request_detach(&self) {
+        let mut state = self.state.borrow_mut();
+        state.network_enabled = false;
+        state.network_pending = false;
+        state.tracker = None;
+        state.detach_pending = true;
+    }
+
+    fn finish_dispatch(&self) {
+        if !std::mem::take(&mut self.state.borrow_mut().detach_pending) {
+            return;
+        }
         let Some(engine) = self.engine.borrow_mut().take() else {
             return;
         };
@@ -2300,7 +2325,13 @@ impl App {
                     }
                 };
                 let received_at_unix_ms = unix_milliseconds();
-                let parsed = parse_response(&bytes, &verified.selection, verified.status);
+                let mut signal = None;
+                let parsed = parse_response_detail(
+                    &bytes,
+                    &verified.selection,
+                    verified.status,
+                    &mut signal,
+                );
                 drop(bytes);
                 match parsed {
                     Ok(parsed) if app.automatic() => {
@@ -2309,6 +2340,9 @@ impl App {
                         app.ui_step(false);
                     }
                     Ok(parsed) => app.accept_sample(parsed, &verified, received_at_unix_ms),
+                    Err(failure) if app.service.is_some() => {
+                        app.service_failure_detail(failure.code(), failure.is_denial(), signal);
+                    }
                     Err(failure) => app.sample_failure(failure),
                 }
                 Ok(())
@@ -2484,7 +2518,6 @@ impl App {
         if let Some(service) = &self.service {
             let active = service.active.borrow_mut().take();
             self.cancel_round();
-            self.disable_network();
             self.state.borrow_mut().auto_stage = None;
             if let Some(job) = active {
                 let accepted = service.bridge.control.complete(
@@ -2761,7 +2794,7 @@ impl App {
                     .set_controller_epoch(state.controller_epoch);
             }
         }
-        self.detach_engine();
+        self.request_detach();
     }
 
     fn tick(self: &Rc<Self>) {
@@ -2943,7 +2976,7 @@ unsafe fn initialize(app: &Rc<App>, profile: PathBuf) -> windows::core::Result<(
                                             .set_controller_epoch(state.controller_epoch);
                                     }
                                 }
-                                app.detach_engine();
+                                app.request_detach();
                             } else if !needed {
                                 app.begin_recycle();
                             }
@@ -3463,7 +3496,9 @@ fn startup(
             }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
+            app.finish_dispatch();
         }
+        app.finish_dispatch();
         let _ = KillTimer(Some(app.hwnd), 1);
         APP.with(|slot| slot.borrow_mut().take());
         drop(app);
@@ -4190,6 +4225,26 @@ mod lifecycle_tests {
         ));
         assert!(!app.initialization_current(3));
         assert!(app.engine.borrow().is_none());
+    }
+
+    #[test]
+    fn retirement_defers_native_release_until_outer_dispatch_and_coalesces_shutdown() {
+        let (handle, app) = fixture();
+        activate_sample(&handle, &app, 55);
+        app.state.borrow_mut().network_enabled = true;
+        // Keep a borrow across the callback to detect any inline engine removal.
+        let engine = app.engine.borrow();
+        app.begin_recycle();
+        assert!(!app.controller_current(3));
+        assert!(app.state.borrow().detach_pending);
+        assert!(!app.state.borrow().network_enabled);
+        app.close();
+        assert!(app.state.borrow().detach_pending);
+        drop(engine);
+        app.finish_dispatch();
+        assert!(!app.state.borrow().detach_pending);
+        let _guard = app.engine.borrow();
+        app.finish_dispatch();
     }
 
     #[test]

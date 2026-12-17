@@ -218,11 +218,51 @@ pub struct ParsedSample {
     pub roles: BTreeMap<String, u8>,
 }
 
-/// Error text is classified in memory and is never returned or serialized.
-fn source_error(errors: &[Value]) -> Failure {
+/// Only structural categories cross the worker boundary. No error payload is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegritySignal {
+    ExplicitFailure,
+    ErrorCode,
+    Message,
+    OtherField,
+}
+
+fn integrity_signal(error: &Value) -> IntegritySignal {
+    let code = error
+        .pointer("/extensions/code")
+        .or_else(|| error.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if [code, message].iter().any(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "integrityfailed"
+                | "integrity_failed"
+                | "integrity check failed"
+                | "integrity check failed."
+        )
+    }) {
+        IntegritySignal::ExplicitFailure
+    } else if code.to_ascii_lowercase().contains("integrity") {
+        IntegritySignal::ErrorCode
+    } else if message.to_ascii_lowercase().contains("integrity") {
+        IntegritySignal::Message
+    } else {
+        IntegritySignal::OtherField
+    }
+}
+
+/// Keep the same conservative stop even when only an auxiliary field matched.
+fn source_error(errors: &[Value], signal: &mut Option<IntegritySignal>) -> Failure {
     for error in errors {
         let text = error.to_string().to_ascii_lowercase();
         if text.contains("integrity") {
+            *signal = Some(integrity_signal(error));
             return Failure::IntegrityDenied;
         }
         if text.contains("rate_limit")
@@ -265,6 +305,16 @@ pub fn parse_response(
     selection: &Selection,
     status: u16,
 ) -> Result<ParsedSample, Failure> {
+    parse_response_detail(bytes, selection, status, &mut None)
+}
+
+fn parse_response_detail(
+    bytes: &[u8],
+    selection: &Selection,
+    status: u16,
+    signal: &mut Option<IntegritySignal>,
+) -> Result<ParsedSample, Failure> {
+    *signal = None;
     if matches!(status, 401 | 403 | 429) {
         return Err(Failure::HttpDenied);
     }
@@ -287,7 +337,7 @@ pub fn parse_response(
     if let Some(errors) = item.get("errors") {
         let errors = errors.as_array().ok_or(Failure::InvalidShape)?;
         if !errors.is_empty() {
-            return Err(source_error(errors));
+            return Err(source_error(errors, signal));
         }
     }
     let chatters = item
@@ -542,6 +592,35 @@ mod tests {
         assert!(!output.contains("bot_one"));
         assert!(!output.contains("Kamet0"));
         assert_eq!(evidence.samples[1].source_error_count, 0);
+    }
+
+    #[test]
+    fn integrity_diagnostics_preserve_denials_without_response_text() {
+        for (error, expected) in [
+            (
+                json!({"message":"IntegrityFailed"}),
+                IntegritySignal::ExplicitFailure,
+            ),
+            (
+                json!({"extensions":{"code":"integrity_required"}}),
+                IntegritySignal::ErrorCode,
+            ),
+            (
+                json!({"message":"integrity private marker"}),
+                IntegritySignal::Message,
+            ),
+            (json!({"path":["integrity"]}), IntegritySignal::OtherField),
+        ] {
+            let body = serde_json::to_vec(&json!([{}, {"errors":[error]}])).unwrap();
+            let mut signal = None;
+            let failure = parse_response_detail(&body, &request(), 200, &mut signal).unwrap_err();
+            assert_eq!(failure, Failure::IntegrityDenied);
+            assert!(failure.is_denial());
+            assert_eq!(signal, Some(expected));
+            assert!(!serde_json::to_string(&signal).unwrap().contains("private"));
+            assert!(parse_response_detail(&body, &request(), 403, &mut signal).is_err());
+            assert_eq!(signal, None);
+        }
     }
 
     #[test]

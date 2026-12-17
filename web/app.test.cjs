@@ -2778,3 +2778,17 @@ test("channel-only searches start with accounts and offer the Community chart on
   assert.ok(app.calls.some(call => call.target.pathname === "/api/timeline"));
   assert.equal(app.get("timeline-panel").hidden, false);
 });
+
+test("Community distinguishes explicit integrity errors from auxiliary matches without rendering raw data", async () => {
+  const state = (signal) => communityState({ paused: true, last_error: "integrity_denied", primary_failure: { code: "integrity_denied", stage: "sampling", integrity_signal: signal } });
+  let status = state("explicit_failure");
+  const app = createApp((target) => target.pathname === "/api/community/status" ? status : undefined);
+  await settle();
+  assert.match(app.get("community-status").textContent, /Twitch reported an integrity check failure/);
+  status = state("other_field");
+  await app.get("refresh-status").dispatch("click"); await settle();
+  assert.match(app.get("community-status").textContent, /Only an auxiliary error field matched/);
+  status = state("private_marker");
+  await app.get("refresh-status").dispatch("click"); await settle();
+  assert.doesNotMatch(app.get("community-status").textContent, /private_marker/);
+});

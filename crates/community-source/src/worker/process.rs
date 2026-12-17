@@ -319,6 +319,7 @@ fn refuse_environment_override(bridge: &Bridge) {
             response_pending: false,
             trigger_pending: false,
             navigation_failure: None,
+            integrity_signal: None,
         }),
         cleanup_diagnostics: Some(CleanupDiagnostics {
             no_browser_cleanup_required: true,

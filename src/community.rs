@@ -690,9 +690,12 @@ impl Coordinator {
                 self.persisted_pause = None;
                 self.paused = false;
                 self.next_start = Instant::now().max(self.next_start);
-                self.service.status.write().await.persisted_pause_reason = None;
-                self.service.status.write().await.last_error = None;
-                self.service.status.write().await.state = "starting";
+                let mut status = self.service.status.write().await;
+                status.persisted_pause_reason = None;
+                status.last_error = None;
+                // Old sign-in redirects must not mask a denial in the next run.
+                status.primary_failure = None;
+                status.state = "starting";
             }
         }
         Ok(ControlReply::Accepted)
@@ -899,21 +902,23 @@ impl Coordinator {
             }
         }
         let mut status = self.service.status.write().await;
-        if report.primary_failure.is_some()
-            && !(status.primary_failure.is_some()
-                && (self
-                    .persisted_pause
-                    .is_some_and(|reason| reason != CommunityPauseReason::CleanupUnconfirmed)
-                    || report.primary_failure.as_ref().is_some_and(|failure| {
-                        matches!(
-                            failure.code,
-                            "cleanup_unconfirmed"
-                                | "controller_cleanup_unconfirmed"
-                                | "operator_cancelled"
-                        )
-                    })))
-        {
-            status.primary_failure = report.primary_failure;
+        if let Some(incoming) = report.primary_failure {
+            let protected = self
+                .persisted_pause
+                .is_some_and(|reason| reason != CommunityPauseReason::CleanupUnconfirmed);
+            let cleanup = matches!(
+                incoming.code,
+                "cleanup_unconfirmed" | "controller_cleanup_unconfirmed" | "operator_cancelled"
+            );
+            let keep_previous = status.primary_failure.as_ref().is_some_and(|previous| {
+                cleanup
+                    || (protected
+                        && (community_source::host::is_source_denial(previous.code)
+                            || !community_source::host::is_source_denial(incoming.code)))
+            });
+            if !keep_previous {
+                status.primary_failure = Some(incoming);
+            }
         }
         if report.cleanup_diagnostics.is_some() {
             status.cleanup_diagnostics = report.cleanup_diagnostics;

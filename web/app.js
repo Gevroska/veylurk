@@ -771,6 +771,15 @@
     if (data.primary_failure) {
       const diagnosticLabel = recoveredDiagnostic ? "Retained source diagnostic (later receipt succeeded)" : data.last_error === data.primary_failure.code ? "Current source diagnostic" : "Retained source diagnostic (current relevance unconfirmed)";
       detail(summary, diagnosticLabel, `${communityCode(data.primary_failure.code)} · ${communityCode(data.primary_failure.stage)}`);
+      if (data.primary_failure.code === "integrity_denied") {
+        const signal = data.primary_failure.integrity_signal;
+        const explanation = signal === "explicit_failure" ? "Twitch reported an integrity check failure."
+          : signal === "error_code" ? "The Twitch error code mentions integrity."
+          : signal === "message" ? "The Twitch error message mentions integrity."
+          : signal === "other_field" ? "Only an auxiliary error field matched. The cause is unconfirmed."
+          : null;
+        if (explanation) detail(summary, "Integrity diagnostic", explanation);
+      }
       detail(summary, "Source diagnostic recorded", communityEventTime(data.primary_failure.observed_at_unix_ms));
     }
     if (data.cleanup_diagnostics) {

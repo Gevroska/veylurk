@@ -112,6 +112,8 @@ pub struct PrimaryFailure {
     pub response_pending: bool,
     pub trigger_pending: bool,
     pub navigation_failure: Option<NavigationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_signal: Option<crate::IntegritySignal>,
 }
 
 /// Fixed origin and native numbers only; never a URL or runtime error string.
@@ -962,6 +964,7 @@ mod tests {
                 response_pending: false,
                 trigger_pending: false,
                 navigation_failure: None,
+                integrity_signal: None,
             }),
             ..Default::default()
         }
@@ -1235,6 +1238,7 @@ mod tests {
                 response_pending: false,
                 trigger_pending: false,
                 navigation_failure: None,
+                integrity_signal: None,
             }),
             cleanup_diagnostics: Some(CleanupDiagnostics {
                 controller_epoch: 7,
