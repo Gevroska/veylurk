@@ -747,7 +747,10 @@ impl Tracker {
         let Some(response) = &candidate.response else {
             return Ok(None);
         };
-        if matches!(response.response.status, 401 | 403 | 429) {
+        if response.response.status == 429 {
+            return Err("rate_limited");
+        }
+        if matches!(response.response.status, 401 | 403) {
             return Err("http_denied");
         }
         if response.response.status != 200 {
@@ -1915,7 +1918,7 @@ mod tests {
         let mut r = resp("a", Some(false));
         r.response.status = 429;
         t.response(2, r).unwrap();
-        assert_eq!(t.take_ready().unwrap_err(), "http_denied");
+        assert_eq!(t.take_ready().unwrap_err(), "rate_limited");
         assert!(event::<IdEvent>(&" ".repeat(EVENT_CAP + 1)).is_err());
         assert!(response_body(
             &json!({"base64Encoded":false,"body":"x".repeat(RESPONSE_CAP+1)}).to_string()

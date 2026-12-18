@@ -2780,6 +2780,19 @@ test("channel-only searches start with accounts and offer the Community chart on
 });
 
 
+test("Community distinguishes an unclassified error from a rate limit and an explicit pause", async () => {
+  let status = communityState({ state: "integrity_recheck", paused: false, last_error: "integrity_unknown", next_due_at_utc: "2026-12-18T02:00:00Z" });
+  const app = createApp((target) => target.pathname === "/api/community/status" ? status : undefined);
+  await settle();
+  assert.match(app.get("community-state").textContent, /One automatic recheck/);
+  assert.match(app.get("community-status").textContent, /A repeat will pause/);
+  assert.equal(app.get("community-resume").disabled, true);
+  status = communityState({state:"paused", paused:true, persisted_pause_reason:"rate_limited",last_error:"rate_limited"});
+  await app.get("refresh-status").dispatch("click"); await settle();
+  assert.match(app.get("community-status").textContent, /rate limit paused/);
+  assert.doesNotMatch(app.get("community-status").textContent, /A repeat will pause/);
+});
+
 test("temporary integrity outage shows the automatic retry and keeps manual Resume disabled", async () => {
   const status = communityState({ state: "integrity_cooldown", paused: false, last_error: "integrity_unavailable", next_due_at_utc: "2026-12-18T02:00:00Z" });
   const app = createApp((target) => target.pathname === "/api/community/status" ? status : undefined);

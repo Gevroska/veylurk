@@ -3,6 +3,76 @@ use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn neutral_integrity_error_rechecks_once_after_restart_and_stops_on_repeat() {
+    let (dir, store, mut runner) = pending_fixture().await;
+    runner.settings.enabled = true;
+    let error = |job_id| HostEvent::SampleCompleted {
+        job_id,
+        channel: "example".into(),
+        outcome: Err(community_source::host::SourceFailure {
+            code: "integrity_unknown",
+            pauses_community: false,
+        }),
+    };
+    runner.event(error(1)).await.unwrap();
+    assert_eq!(store.community_pause().await.unwrap(), None);
+    assert_eq!(runner.integrity_recheck.as_deref(), Some("example"));
+    let (_, mut restored) = Community::initialize(store.clone(), dir.path().join("profile"))
+        .await
+        .unwrap();
+    restored.settings.enabled = true;
+    restored.sync_channels(&["another".into(), "example".into()]);
+    restored.refresh_status().await;
+    {
+        let s = restored.service.status.read().await;
+        assert_eq!(s.state, "integrity_recheck");
+        assert_eq!(s.next_channel.as_deref(), Some("example"));
+        assert!(s.next_due_at_utc.is_some());
+        assert!(!s.paused);
+    }
+    assert!(restored.next_start > Instant::now() + Duration::from_secs(3500));
+    restored.step().await.unwrap();
+    assert_eq!(restored.host_start_attempts, 0);
+    restored.next_start = Instant::now();
+    assert!(restored.prepare_sample("example".into()).await.unwrap());
+    restored.event(error(1)).await.unwrap();
+    assert!(restored.paused);
+    assert_eq!(
+        store.community_pause().await.unwrap(),
+        Some(CommunityPauseReason::IntegrityDenied)
+    );
+    let (_, mut final_runner) = Community::initialize(store, dir.path().join("profile"))
+        .await
+        .unwrap();
+    final_runner.settings.enabled = true;
+    final_runner.sync_channels(&["example".into()]);
+    final_runner.next_start = Instant::now();
+    final_runner.step().await.unwrap();
+    assert!(final_runner.paused);
+    assert_eq!(final_runner.host_start_attempts, 0);
+}
+
+#[tokio::test]
+async fn a_verified_success_clears_the_single_integrity_recheck() {
+    let (_dir, store, mut runner) = pending_fixture().await;
+    runner.settings.enabled = true;
+    runner
+        .finish_failure(CommunityFailureCode::IntegrityUnknown, false)
+        .await
+        .unwrap();
+    assert!(runner.integrity_recheck.is_some());
+    runner.job_id = 1;
+    runner.next_start = Instant::now();
+    assert!(runner.prepare_sample("example".into()).await.unwrap());
+    let mut sample = source_sample();
+    sample.received_at_unix_ms = Utc::now().timestamp_millis();
+    runner.finish_success(sample).await.unwrap();
+    assert!(runner.integrity_recheck.is_none());
+    assert_eq!(store.community_pending_recheck().await.unwrap(), None);
+    assert_eq!(store.community_pause().await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn transient_integrity_outage_waits_across_rooms_and_restart_then_recovers() {
     let (dir, store, mut runner) = pending_fixture().await;
     runner.settings.enabled = true;

@@ -2245,6 +2245,10 @@ impl App {
         };
         let body = match ready {
             Some(Ok(Some(body))) => body,
+            Some(Err("rate_limited")) => {
+                self.sample_failure(Failure::RateLimited);
+                return;
+            }
             Some(Err("http_denied")) => {
                 self.sample_failure(Failure::HttpDenied);
                 return;
@@ -2302,6 +2306,10 @@ impl App {
                 };
                 let verified = match verified {
                     Ok(verified) => verified,
+                    Err("rate_limited") => {
+                        app.sample_failure(Failure::RateLimited);
+                        return Ok(());
+                    }
                     Err("http_denied") => {
                         app.sample_failure(Failure::HttpDenied);
                         return Ok(());
@@ -2374,7 +2382,9 @@ impl App {
             return;
         }
         if let Err(code) = self.revalidate_pending_body(generation) {
-            if code == "http_denied" {
+            if code == "rate_limited" {
+                self.sample_failure(Failure::RateLimited);
+            } else if code == "http_denied" {
                 self.sample_failure(Failure::HttpDenied);
             } else {
                 self.fail(
@@ -2409,7 +2419,9 @@ impl App {
                 }
                 // Include every event delivered while Network.disable was pending.
                 if let Err(code) = app.revalidate_pending_body(generation) {
-                    if code == "http_denied" {
+                    if code == "rate_limited" {
+                        app.sample_failure(Failure::RateLimited);
+                    } else if code == "http_denied" {
                         app.sample_failure(Failure::HttpDenied);
                     } else {
                         app.fail(
@@ -2501,6 +2513,7 @@ impl App {
             .and_then(|tracker| tracker.complete_body(generation, &body.id));
         match verified {
             Ok(body) => self.accept_sample(parsed, &body, received_at_unix_ms),
+            Err("rate_limited") => self.sample_failure(Failure::RateLimited),
             Err("http_denied") => self.sample_failure(Failure::HttpDenied),
             Err(code) => self.fail(
                 code,

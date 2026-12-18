@@ -137,6 +137,7 @@ pub enum CommunityFailureCode {
     AmbiguousSource,
     BatchMismatch,
     SourceErrors,
+    IntegrityUnknown,
     IntegrityUnavailable,
     MissingChatters,
     InvalidShape,
@@ -167,6 +168,7 @@ impl CommunityFailureCode {
             Self::AmbiguousSource => "ambiguous_source",
             Self::BatchMismatch => "batch_mismatch",
             Self::SourceErrors => "source_errors",
+            Self::IntegrityUnknown => "integrity_unknown",
             Self::IntegrityUnavailable => "integrity_unavailable",
             Self::MissingChatters => "missing_chatters",
             Self::InvalidShape => "invalid_shape",
@@ -630,6 +632,23 @@ fn stamp(value: &str) -> Result<String, StoreError> {
 }
 
 impl Store {
+    pub(crate) async fn community_pending_recheck(
+        &self,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.call_read(Operation::Query, |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT channel,completed_at_utc FROM community_samples
+                 WHERE id=(SELECT MAX(id) FROM community_samples)
+                   AND outcome='failed' AND failure_code=?1",
+                    [CommunityFailureCode::IntegrityUnknown.code()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     /// Restore the cooldown from committed attempts only. Never reinterpret
     /// historical integrity denials or change the owner's durable pause.
     pub(crate) async fn community_outage_tail(&self) -> Result<Option<(String, u32)>, StoreError> {

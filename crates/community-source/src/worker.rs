@@ -348,6 +348,7 @@ const FIXED_STRINGS: &[&str] = &[
     "initializing",
     "integrity",
     "integrity_denied",
+    "integrity_unknown",
     "integrity_unavailable",
     "invalid_channel",
     "invalid_circuits",

@@ -116,6 +116,7 @@ pub enum Failure {
     HttpError,
     RateLimited,
     IntegrityDenied,
+    IntegrityUnknown,
     IntegrityUnavailable,
     AuthenticationDenied,
     ChallengeDenied,
@@ -140,6 +141,7 @@ impl Failure {
             Self::HttpError => "http_error",
             Self::RateLimited => "rate_limited",
             Self::IntegrityDenied => "integrity_denied",
+            Self::IntegrityUnknown => "integrity_unknown",
             Self::IntegrityUnavailable => "integrity_unavailable",
             Self::AuthenticationDenied => "authentication_denied",
             Self::ChallengeDenied => "challenge_denied",
@@ -340,11 +342,64 @@ fn temporary_integrity_error(error: &Value) -> bool {
             ))
 }
 
-/// Keep the same conservative stop even when only an auxiliary field matched.
+// Only neutral error labels qualify. An actual refusal, a failed check,
+// instructions from the service or ambiguous extra fields stay protected.
+fn unclassified_integrity_error(error: &Value) -> bool {
+    let Some(fields) = error.as_object() else {
+        return false;
+    };
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "extensions" | "code" | "message" | "path" | "locations"
+        )
+    }) {
+        return false;
+    }
+    let code = match (fields.get("extensions"), fields.get("code")) {
+        (Some(Value::Object(ext)), None) if ext.len() == 1 => ext.get("code"),
+        (None, code) => code,
+        _ => return false,
+    };
+    let neutral = |value: &Value| {
+        value.as_str().is_some_and(|s| {
+            matches!(
+                s.trim()
+                    .to_ascii_lowercase()
+                    .replace([' ', '-'], "_")
+                    .as_str(),
+                "integrity"
+                    | "integrity_error"
+                    | "integrity_check_error"
+                    | "unknown_integrity_error"
+            )
+        })
+    };
+    code.is_some_and(neutral) && fields.get("message").is_none_or(neutral)
+}
+
+fn rate_limit_signal(error: &Value) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("rate_limit")
+        || text.contains("too_many_requests")
+        || text.contains("too many requests")
+        || text.contains("rate limit")
+        || ["/extensions/status", "/extensions/httpStatus"]
+            .iter()
+            .any(|key| error.pointer(key).and_then(Value::as_u64) == Some(429))
+}
+
 fn source_error(errors: &[Value], signal: &mut Option<IntegritySignal>) -> Failure {
+    if errors.iter().any(rate_limit_signal) {
+        return Failure::RateLimited;
+    }
     if let [error] = errors {
         if temporary_integrity_error(error) {
             return Failure::IntegrityUnavailable;
+        }
+        if unclassified_integrity_error(error) {
+            *signal = Some(IntegritySignal::ErrorCode);
+            return Failure::IntegrityUnknown;
         }
     }
     for error in errors {
@@ -352,12 +407,6 @@ fn source_error(errors: &[Value], signal: &mut Option<IntegritySignal>) -> Failu
         if text.contains("integrity") {
             *signal = Some(integrity_signal(error));
             return Failure::IntegrityDenied;
-        }
-        if text.contains("rate_limit")
-            || text.contains("too_many_requests")
-            || text.contains("too many requests")
-        {
-            return Failure::RateLimited;
         }
         if [
             "captcha",
@@ -403,7 +452,10 @@ fn parse_response_detail(
     signal: &mut Option<IntegritySignal>,
 ) -> Result<ParsedSample, Failure> {
     *signal = None;
-    if matches!(status, 401 | 403 | 429) {
+    if status == 429 {
+        return Err(Failure::RateLimited);
+    }
+    if matches!(status, 401 | 403) {
         return Err(Failure::HttpDenied);
     }
     if status != 200 {
@@ -712,7 +764,40 @@ mod tests {
     }
 
     #[test]
-    fn only_explicitly_transient_integrity_errors_are_retryable() {
+    fn ambiguous_integrity_codes_are_distinct_from_refusals_and_rate_limits() {
+        let parse = |errors: Value, status| {
+            let body = serde_json::to_vec(&json!([{}, {"errors":errors}])).unwrap();
+            parse_response(&body, &request(), status).unwrap_err()
+        };
+        let generic = json!({"extensions":{"code":"INTEGRITY_ERROR"}});
+        assert_eq!(parse(json!([generic]), 200), Failure::IntegrityUnknown);
+        assert_eq!(parse(json!([generic]), 429), Failure::RateLimited);
+        assert_eq!(
+            parse(json!([generic,{"message":"Too many requests"}]), 200),
+            Failure::RateLimited
+        );
+        assert_eq!(
+            parse(
+                json!([{"extensions":{"code":"integrity","status":429}}]),
+                200
+            ),
+            Failure::RateLimited
+        );
+        for error in [
+            json!({"extensions":{"code":"integrity_error","retryable":false}}),
+            json!({"extensions":{"code":"integrity_error","status":403}}),
+            json!({"extensions":{"code":"integrity_error"},"message":"Access denied"}),
+            json!({"extensions":{"code":"integrity_error"},"message":"Integrity check failed"}),
+            json!({"extensions":{"code":"integrity_denied"}}),
+            json!({"extensions":{"code":"integrity_required"}}),
+        ] {
+            assert!(parse(json!([error]), 200).is_denial());
+        }
+        assert!(parse(json!([generic, {"message":"captcha"}]), 200).is_denial());
+    }
+
+    #[test]
+    fn explicit_integrity_outages_preserve_all_hard_denials() {
         let parse = |errors: Value, status| {
             let body = serde_json::to_vec(&json!([{}, {"errors":errors}])).unwrap();
             parse_response(&body, &request(), status).unwrap_err()

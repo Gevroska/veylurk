@@ -750,7 +750,9 @@
     $("community-login").disabled = communitySaving || stopping;
     $("community-resume").disabled = communitySaving || stopping || !data.paused || !communitySettings || !communitySettings.enabled;
     const integrityWait = !data.paused && data.state === "integrity_cooldown";
+    const integrityRecheck = !data.paused && data.state === "integrity_recheck";
     $("community-state").textContent = data.paused ? "Paused — explicit resume required"
+      : integrityRecheck ? "One automatic recheck scheduled"
       : integrityWait ? "Temporary outage · automatic retry scheduled" : label(communityCode(data.state));
     const recoveredDiagnostic = communityReceiptAfterDiagnostic(data);
     const retainedError = !data.paused && recoveredDiagnostic && data.last_error === data.primary_failure?.code;
@@ -758,6 +760,9 @@
     const summary = node("dl", null, "detail-list");
     const pauseExplanation = communityPauseExplanation(data);
     if (pauseExplanation) detail(summary, "Pause reason", pauseExplanation);
+    if (integrityRecheck) detail(summary, "Automatic recheck", data.next_due_at_utc
+      ? "Unclassified integrity error. One check at " + timestamp(data.next_due_at_utc) + ". A repeat will pause Community."
+      : "Waiting for a selected channel.");
     if (integrityWait) detail(summary, "Automatic retry", data.next_due_at_utc
       ? "Twitch integrity service temporarily unavailable. Next attempt " + timestamp(data.next_due_at_utc)
       : "Waiting for a selected channel.");
