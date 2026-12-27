@@ -430,6 +430,7 @@ pub enum Event {
 pub enum Category {
     IntegrityCheckFailed,
     IntegrityAccessDenied,
+    IntegrityChallenge,
     IntegrityCode,
     IntegrityMessage,
     IntegrityAuxiliary,
@@ -697,6 +698,7 @@ impl Diagnostics {
             category: match signal {
                 IntegritySignal::ExplicitFailure => Category::IntegrityCheckFailed,
                 IntegritySignal::ExplicitDenial => Category::IntegrityAccessDenied,
+                IntegritySignal::Challenge => Category::IntegrityChallenge,
                 IntegritySignal::ErrorCode => Category::IntegrityCode,
                 IntegritySignal::Message => Category::IntegrityMessage,
                 IntegritySignal::OtherField => Category::IntegrityAuxiliary,

@@ -785,6 +785,7 @@
         const signal = data.primary_failure.integrity_signal;
         const explanation = signal === "explicit_failure" ? "Twitch reported an integrity check failure."
           : signal === "explicit_denial" ? "Twitch explicitly denied access or required an integrity check."
+          : signal === "challenge" ? "Twitch requested an integrity challenge. Collection is paused."
           : signal === "error_code" ? "The Twitch error code mentions integrity."
           : signal === "message" ? "The Twitch error message mentions integrity."
           : signal === "other_field" ? "Only an auxiliary error field matched. The cause is unconfirmed."

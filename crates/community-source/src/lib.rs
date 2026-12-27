@@ -228,6 +228,7 @@ pub struct ParsedSample {
 pub enum IntegritySignal {
     ExplicitFailure,
     ExplicitDenial,
+    Challenge,
     ErrorCode,
     Message,
     OtherField,
@@ -245,18 +246,24 @@ fn integrity_signal(error: &Value) -> IntegritySignal {
         .unwrap_or_default();
     if [code, message].iter().any(|value| {
         matches!(
-            value.trim().to_ascii_lowercase().as_str(),
+            normalize_integrity(value).as_str(),
             "integrityfailed"
                 | "integrity_failed"
-                | "integrity check failed"
-                | "integrity check failed."
+                | "integritycheckfailed"
+                | "integrity_check_failed"
+                | "failed_integrity_check"
         )
     }) {
         IntegritySignal::ExplicitFailure
     } else if [code, message].iter().any(|s| {
         matches!(
             normalize_integrity(s).as_str(),
-            "integrity_denied" | "integrity_required" | "integrity_check_denied"
+            "integrity_denied"
+                | "integrity_required"
+                | "integrity_check_denied"
+                | "integritydenied"
+                | "integrityrequired"
+                | "integritycheckdenied"
         )
     }) {
         IntegritySignal::ExplicitDenial
@@ -399,6 +406,8 @@ fn unclassified_integrity_error(error: &Value) -> bool {
 fn rate_limit_signal(error: &Value) -> bool {
     let text = error.to_string().to_ascii_lowercase();
     text.contains("rate_limit")
+        || text.contains("ratelimitexceeded")
+        || text.contains("toomanyrequests")
         || text.contains("too_many_requests")
         || text.contains("too many requests")
         || text.contains("rate limit")
@@ -492,6 +501,22 @@ fn parse_response_detail(
         }
         &value
     };
+    // A GraphQL envelope can carry a challenge separately from its errors.
+    // Inspect only the correlated operation and retain no challenge payload.
+    if let Some(challenge) = item
+        .pointer("/extensions/challenge")
+        .filter(|v| !v.is_null())
+    {
+        if challenge
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("integrity"))
+        {
+            *signal = Some(IntegritySignal::Challenge);
+            return Err(Failure::IntegrityDenied);
+        }
+        return Err(Failure::ChallengeDenied);
+    }
     if let Some(errors) = item.get("errors") {
         let errors = errors.as_array().ok_or(Failure::InvalidShape)?;
         if !errors.is_empty() {
@@ -753,10 +778,38 @@ mod tests {
     }
 
     #[test]
+    fn envelope_challenges_override_neutral_errors_only_on_the_selected_operation() {
+        let challenge = json!({"extensions":{"challenge":{"type":"integrity"}},
+            "errors":[{"message":"Integrity error."}]});
+        let mut signal = None;
+        let selected = serde_json::to_vec(&json!([{}, challenge])).unwrap();
+        assert_eq!(
+            parse_response_detail(&selected, &request(), 200, &mut signal).unwrap_err(),
+            Failure::IntegrityDenied
+        );
+        assert_eq!(signal, Some(IntegritySignal::Challenge));
+        let other =
+            serde_json::to_vec(&json!([challenge,{"errors":[{"message":"Integrity error."}]}]))
+                .unwrap();
+        assert_eq!(
+            parse_response(&other, &request(), 200).unwrap_err(),
+            Failure::IntegrityUnknown
+        );
+    }
+
+    #[test]
     fn integrity_diagnostics_preserve_denials_without_response_text() {
         for (error, expected) in [
             (
                 json!({"message":"IntegrityFailed"}),
+                IntegritySignal::ExplicitFailure,
+            ),
+            (
+                json!({"extensions":{"code":"IntegrityCheckFailed"}}),
+                IntegritySignal::ExplicitFailure,
+            ),
+            (
+                json!({"message":"failed integrity check"}),
                 IntegritySignal::ExplicitFailure,
             ),
             (
@@ -796,6 +849,12 @@ mod tests {
             parse_response(&body, &request(), status).unwrap_err()
         };
         let generic = json!({"extensions":{"code":"INTEGRITY_ERROR"}});
+        for code in ["TooManyRequests", "RateLimitExceeded"] {
+            assert_eq!(
+                parse(json!([{"extensions":{"code":code}}]), 200),
+                Failure::RateLimited
+            );
+        }
         assert_eq!(parse(json!([generic]), 200), Failure::IntegrityUnknown);
         for error in [
             json!({"message":"Integrity error."}),
