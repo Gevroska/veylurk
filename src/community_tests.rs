@@ -2,6 +2,144 @@ use super::*;
 use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
+fn clean_worker_stop() -> HostEvent {
+    HostEvent::Stopped {
+        cleanup_confirmed: true,
+        diagnostics: FaultReport {
+            worker: Some(WorkerDiagnostics {
+                process_id: Some(17),
+                started_at_unix_ms: Some(123),
+                exit_code: Some(0),
+                worker_tree_exited: true,
+                containment_confirmed: true,
+                failure: None,
+            }),
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn first_thread_launch_failure_uses_backoff_without_opening_a_job() {
+    let (_directory, store, mut runner) = pending_fixture().await;
+    runner
+        .finish_failure(CommunityFailureCode::HostFailure, false)
+        .await
+        .unwrap();
+    runner.settings.enabled = true;
+    tokio::time::pause();
+    for (n, delay) in [5, 10, 20, 40, 60, 60].into_iter().enumerate() {
+        runner.step().await.unwrap();
+        runner.step().await.unwrap();
+        assert_eq!(runner.host_start_attempts, n + 1);
+        assert!(!runner.paused && runner.pending.is_none());
+        assert_eq!(
+            runner.recovery_retry_at.unwrap() - Instant::now(),
+            Duration::from_secs(delay)
+        );
+        tokio::time::advance(Duration::from_secs(delay)).await;
+    }
+    tokio::time::resume();
+    assert_eq!(store.community_pause().await.unwrap(), None);
+    assert_eq!(store.community_stats().await.unwrap().sample_count, 1);
+}
+
+#[tokio::test]
+async fn stalled_job_waits_for_terminal_proof_and_a_late_denial_wins() {
+    for denied in [false, true] {
+        let (_directory, store, mut runner) = pending_fixture().await;
+        runner.settings.enabled = true;
+        runner.pending.as_mut().unwrap().started = Instant::now() - JOB_TIMEOUT;
+        runner.step().await.unwrap();
+        assert_eq!(runner.watchdog_stop, Some("job_timeout"));
+        runner.refresh_status().await;
+        assert_eq!(runner.service.status.read().await.state, "recovering");
+        if denied {
+            runner
+                .record_fault(FaultReport {
+                    source_barrier: Some(community_source::host::SourceBarrier {
+                        code: "integrity_denied",
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        runner
+            .event(HostEvent::SampleCompleted {
+                job_id: 1,
+                channel: "example".into(),
+                outcome: Err(community_source::host::SourceFailure {
+                    code: "operator_cancelled",
+                    pauses_community: false,
+                }),
+            })
+            .await
+            .unwrap();
+        runner.step().await.unwrap();
+        assert_eq!(runner.host_start_attempts, 0);
+        assert!(runner.recovery_retry_at.is_none());
+        runner.event(clean_worker_stop()).await.unwrap();
+        assert_eq!(runner.recovery_retry_at.is_some(), !denied);
+        assert_eq!(runner.paused, denied);
+        assert_eq!(
+            store.community_pause().await.unwrap(),
+            denied.then_some(CommunityPauseReason::IntegrityDenied)
+        );
+        let stats = store.community_stats().await.unwrap();
+        assert_eq!((stats.pending_count, stats.sample_count), (0, 1));
+        if !denied {
+            assert_eq!(stats.failed_count, 1);
+            assert!(runner.next_start > Instant::now());
+        }
+    }
+}
+
+#[tokio::test]
+async fn watchdog_never_replaces_an_unconfirmed_worker_or_restarts_after_disable() {
+    for disable in [false, true] {
+        let (_directory, store, mut runner) = pending_fixture().await;
+        runner.settings.enabled = true;
+        runner.ready_deadline = Some(Instant::now());
+        runner.step().await.unwrap();
+        assert_eq!(runner.watchdog_stop, Some("worker_start_timeout"));
+        if disable {
+            runner.settings.enabled = false;
+            runner.event(clean_worker_stop()).await.unwrap();
+        } else {
+            runner
+                .event(HostEvent::Stopped {
+                    cleanup_confirmed: false,
+                    diagnostics: FaultReport::default(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                store.community_pause().await.unwrap(),
+                Some(CommunityPauseReason::CleanupUnconfirmed)
+            );
+        }
+        assert!(runner.recovery_retry_at.is_none());
+        assert_eq!(runner.host_start_attempts, 0);
+    }
+}
+
+#[tokio::test]
+async fn busy_worker_restarts_only_after_supervisor_cleanup() {
+    let (_directory, store, mut runner) = pending_fixture().await;
+    runner.settings.enabled = true;
+    runner
+        .failed_dispatch(Some(community_source::host::CommandError::Busy))
+        .await
+        .unwrap();
+    assert_eq!(runner.watchdog_stop, Some("worker_busy"));
+    runner.step().await.unwrap();
+    assert_eq!(runner.host_start_attempts, 0);
+    runner.event(clean_worker_stop()).await.unwrap();
+    assert!(!runner.paused && runner.recovery_retry_at.is_some());
+    assert_eq!(store.community_stats().await.unwrap().failed_count, 1);
+}
+
 #[tokio::test]
 async fn neutral_integrity_error_rechecks_once_after_restart_and_stops_on_repeat() {
     let (dir, store, mut runner) = pending_fixture().await;

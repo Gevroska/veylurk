@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS metadata_broadcasts (
  started_at TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_live_at TEXT NOT NULL,
  offline_observed_at TEXT);
 CREATE INDEX IF NOT EXISTS metadata_broadcasts_channel ON metadata_broadcasts(channel,id);
+CREATE INDEX IF NOT EXISTS metadata_broadcasts_open ON metadata_broadcasts(channel) WHERE offline_observed_at IS NULL;
 CREATE TABLE IF NOT EXISTS metadata_checks (
  id INTEGER PRIMARY KEY, channel TEXT NOT NULL, checked_at TEXT NOT NULL,
  state TEXT NOT NULL, broadcast_id INTEGER REFERENCES metadata_broadcasts(id),
@@ -1068,7 +1069,7 @@ fn record_check(
     match result {
         Err(code) => {
             for channel in channels {
-                transaction.execute("INSERT INTO metadata_checks(channel,checked_at,state,error_code) VALUES(?1,?2,'unknown',?3)",params![channel,checked_at,code])?;
+                transaction.prepare_cached("INSERT INTO metadata_checks(channel,checked_at,state,error_code) VALUES(?1,?2,'unknown',?3)")?.execute(params![channel,checked_at,code])?;
             }
         }
         Ok(poll) => {
@@ -1079,7 +1080,7 @@ fn record_check(
                 .collect();
             for channel in channels {
                 if !poll.users.contains_key(channel) {
-                    transaction.execute("INSERT INTO metadata_checks(channel,checked_at,state,error_code) VALUES(?1,?2,'unknown','Channel login could not be resolved.')",params![channel,checked_at])?;
+                    transaction.prepare_cached("INSERT INTO metadata_checks(channel,checked_at,state,error_code) VALUES(?1,?2,'unknown','Channel login could not be resolved.')")?.execute(params![channel,checked_at])?;
                     continue;
                 }
                 if let Some(stream) = by_channel.get(channel) {
@@ -1087,39 +1088,33 @@ fn record_check(
                         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
                         .with_timezone(&Utc)
                         .to_rfc3339_opts(SecondsFormat::Millis, true);
-                    let identity: Option<(String, String)> = transaction
-                        .query_row(
-                            "SELECT channel,started_at FROM metadata_broadcasts WHERE stream_id=?1",
-                            [&stream.id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .optional()?;
-                    if identity.is_some_and(|(known_channel, known_start)| {
-                        known_channel != *channel || known_start != started_at
-                    }) {
-                        // Do not silently reassign older login-based evidence after an identity change.
-                        return Err(rusqlite::Error::InvalidQuery);
-                    }
-                    transaction.execute("UPDATE metadata_broadcasts SET offline_observed_at=COALESCE(offline_observed_at,?1) WHERE channel=?2 AND stream_id<>?3 AND offline_observed_at IS NULL",params![checked_at,channel,stream.id])?;
-                    let previous: Option<(i64,String,String,String)> = transaction.query_row("SELECT id,title,game_name,language FROM metadata_broadcasts WHERE stream_id=?1",[&stream.id],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
-                    transaction.execute("INSERT INTO metadata_broadcasts(stream_id,channel,title,game_name,language,started_at,first_seen_at,last_live_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7) ON CONFLICT(stream_id) DO UPDATE SET title=excluded.title,game_name=excluded.game_name,language=excluded.language,last_live_at=excluded.last_live_at,offline_observed_at=NULL",params![stream.id,channel,stream.title,stream.game_name,stream.language,started_at,checked_at])?;
-                    let id: i64 = transaction.query_row(
-                        "SELECT id FROM metadata_broadcasts WHERE stream_id=?1",
-                        [&stream.id],
-                        |row| row.get(0),
-                    )?;
-                    let changed = previous.is_none_or(|(_, title, game, language)| {
-                        title != stream.title
-                            || game != stream.game_name
-                            || language != stream.language
-                    });
+                    let previous = transaction.prepare_cached(
+                        "SELECT channel,started_at,title,game_name,language FROM metadata_broadcasts WHERE stream_id=?1"
+                    )?.query_row([&stream.id], |row| {
+                        Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
+                            row.get::<_,String>(3)?,row.get::<_,String>(4)?))
+                    }).optional()?;
+                    let changed = match previous {
+                        Some((known, start, title, game, language)) => {
+                            // Never reassign existing login-based evidence.
+                            if known != *channel || start != started_at {
+                                return Err(rusqlite::Error::InvalidQuery);
+                            }
+                            title != stream.title
+                                || game != stream.game_name
+                                || language != stream.language
+                        }
+                        None => true,
+                    };
+                    transaction.prepare_cached("UPDATE metadata_broadcasts SET offline_observed_at=?1 WHERE channel=?2 AND stream_id<>?3 AND offline_observed_at IS NULL")?.execute(params![checked_at,channel,stream.id])?;
+                    let id: i64 = transaction.prepare_cached("INSERT INTO metadata_broadcasts(stream_id,channel,title,game_name,language,started_at,first_seen_at,last_live_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7) ON CONFLICT(stream_id) DO UPDATE SET title=excluded.title,game_name=excluded.game_name,language=excluded.language,last_live_at=excluded.last_live_at,offline_observed_at=NULL RETURNING id")?.query_row(params![stream.id,channel,stream.title,stream.game_name,stream.language,started_at,checked_at], |row| row.get(0))?;
                     if changed {
-                        transaction.execute("INSERT INTO metadata_titles(broadcast_id,seen_at,title,game_name,language) VALUES(?1,?2,?3,?4,?5)",params![id,checked_at,stream.title,stream.game_name,stream.language])?;
+                        transaction.prepare_cached("INSERT INTO metadata_titles(broadcast_id,seen_at,title,game_name,language) VALUES(?1,?2,?3,?4,?5)")?.execute(params![id,checked_at,stream.title,stream.game_name,stream.language])?;
                     }
-                    transaction.execute("INSERT INTO metadata_checks(channel,checked_at,state,broadcast_id,viewer_count) VALUES(?1,?2,'live',?3,?4)",params![channel,checked_at,id,stream.viewer_count as i64])?;
+                    transaction.prepare_cached("INSERT INTO metadata_checks(channel,checked_at,state,broadcast_id,viewer_count) VALUES(?1,?2,'live',?3,?4)")?.execute(params![channel,checked_at,id,stream.viewer_count as i64])?;
                 } else {
-                    transaction.execute("UPDATE metadata_broadcasts SET offline_observed_at=COALESCE(offline_observed_at,?1) WHERE channel=?2 AND offline_observed_at IS NULL",params![checked_at,channel])?;
-                    transaction.execute("INSERT INTO metadata_checks(channel,checked_at,state) VALUES(?1,?2,'offline')",params![channel,checked_at])?;
+                    transaction.prepare_cached("UPDATE metadata_broadcasts SET offline_observed_at=?1 WHERE channel=?2 AND offline_observed_at IS NULL")?.execute(params![checked_at,channel])?;
+                    transaction.prepare_cached("INSERT INTO metadata_checks(channel,checked_at,state) VALUES(?1,?2,'offline')")?.execute(params![channel,checked_at])?;
                 }
             }
         }

@@ -36,6 +36,10 @@ const RENDER_ID: usize = 104;
 const ARM_TIME: Duration = Duration::from_secs(25);
 const ROUND_GAP: Duration = Duration::from_secs(30);
 const FLUSH_TIME: Duration = Duration::from_secs(5);
+// A committed sample leaves at least 30 seconds before another dispatch.
+// Let delayed WebView2 exit notifications arrive within that unused gap.
+// Explicit shutdown and pending failure delivery keep the short deadline.
+const SUCCESS_RECYCLE_GRACE: Duration = Duration::from_secs(12);
 const TOOLBAR_HEIGHT: i32 = 92;
 const IDLE_PAUSE_CHECK_LIMIT: Duration = Duration::from_secs(5);
 
@@ -214,6 +218,7 @@ struct State {
     trigger_deadline: Option<sampling::TriggerDeadline>,
     controller_epoch: u64,
     recycling_at: Option<Instant>,
+    recycling_success: bool,
     detach_pending: bool,
     initializing_at: Option<Instant>,
     login_failure_reported: bool,
@@ -236,6 +241,7 @@ impl State {
 
     fn reset_after_cleanup(&mut self) {
         self.recycling_at = None;
+        self.recycling_success = false;
         self.browser = BrowserLifecycle::default();
         self.navigation_gate = sampling::NavigationGate::default();
         self.navigation_ready = false;
@@ -931,8 +937,21 @@ impl App {
         }
         let recycling = self.state.borrow().recycling_at;
         if let Some(started) = recycling {
-            let exited = self.state.borrow().browser.diagnostics.normal_exit_observed;
-            if exited || started.elapsed() >= FLUSH_TIME {
+            let (exited, failed, after_success) = {
+                let state = self.state.borrow();
+                let diagnostics = &state.browser.diagnostics;
+                (
+                    diagnostics.normal_exit_observed,
+                    diagnostics.browser_process_failed(),
+                    state.recycling_success,
+                )
+            };
+            let limit = if after_success && !failed {
+                SUCCESS_RECYCLE_GRACE
+            } else {
+                FLUSH_TIME
+            };
+            if exited || started.elapsed() >= limit {
                 let confirmed = self.complete_cleanup(started);
                 if !confirmed {
                     service.bridge.emit(Status::Paused {
@@ -2540,6 +2559,7 @@ impl App {
                 if accepted {
                     // Retire the source page during the global completion gap.
                     // Cleanup cannot replace the already accepted success.
+                    self.state.borrow_mut().recycling_success = true;
                     self.begin_recycle();
                 }
             }
@@ -4313,6 +4333,9 @@ mod lifecycle_tests {
         activate_sample(&handle, &app, 47);
         deliver_sample(&app);
         app.state.borrow_mut().recycling_at = Some(Instant::now() - FLUSH_TIME);
+        app.service_tick();
+        assert!(app.state.borrow().recycling_at.is_some());
+        app.state.borrow_mut().recycling_at = Some(Instant::now() - SUCCESS_RECYCLE_GRACE);
         // No exit is observed and this fixture has no native engine. The real
         // timer takes the unconfirmed cleanup path without initializing one.
         app.service_tick();

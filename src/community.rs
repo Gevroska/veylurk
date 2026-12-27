@@ -9,7 +9,7 @@ use axum::{
 use chrono::{SecondsFormat, Utc};
 use community_source::host::{
     CleanupDiagnostics, FaultReport, HostEvent, HostHandle, HostOptions, HostTermination,
-    PrimaryFailure, SourceSample, WindowDismissal, WorkerDiagnostics,
+    HostTerminationReason, PrimaryFailure, SourceSample, WindowDismissal, WorkerDiagnostics,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -149,6 +149,8 @@ pub struct Coordinator {
     profile_dir: PathBuf,
     host: Option<HostHandle>,
     ready: bool,
+    ready_deadline: Option<Instant>,
+    watchdog_stop: Option<&'static str>,
     run_id: Option<i64>,
     pending: Option<Pending>,
     settings: CommunitySettings,
@@ -365,6 +367,8 @@ impl Community {
             profile_dir,
             host: None,
             ready: false,
+            ready_deadline: None,
+            watchdog_stop: None,
             run_id: None,
             pending: None,
             settings,
@@ -475,8 +479,8 @@ impl Coordinator {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), StoreError> {
         self.shutdown = Some(shutdown.clone());
-        let mut timer = tokio::time::interval(Duration::from_millis(250));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // In-flight work needs prompt event delivery. A dormant worker has
+        // no scheduled samples and can report lifecycle events at a lower rate.
         let result = async {
             // A watch receiver marks updates seen when changed() completes.
             // Reconcile on that wake or on changes racing a different wake.
@@ -490,8 +494,14 @@ impl Coordinator {
                 self.events().await?;
                 self.step().await?;
                 self.refresh_status().await;
+                let active = self.settings.enabled && !self.paused && !self.schedule.is_empty();
+                let poll = if self.pending.is_none() && !active && self.ready && self.watchdog_stop.is_none() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(250)
+                };
                 tokio::select! {
-                    _ = timer.tick() => {},
+                    _ = tokio::time::sleep(poll), if self.host.is_some() || active => {},
                     changed = selected.changed() => { if changed.is_err() { break; } reconcile = true; },
                     changed = shutdown.changed() => { if changed.is_err() { break; } },
                     command = self.commands.recv() => {
@@ -635,6 +645,7 @@ impl Coordinator {
         }) {
             Ok(host) => {
                 self.host = Some(host);
+                self.ready_deadline = Some(Instant::now() + JOB_TIMEOUT);
                 self.host_generation = self.host_generation.wrapping_add(1);
                 self.quarantine_observed = false;
                 self.ready = false;
@@ -652,23 +663,60 @@ impl Coordinator {
                 }
                 true
             }
-            Err(_) => {
-                if self.recovery_retry_at.is_some() {
-                    // spawn returned no host, so it transferred no live owner.
-                    self.worker_failures = self.worker_failures.saturating_add(1);
-                    self.recovery_retry_at =
-                        Some(Instant::now() + worker_retry_delay(self.worker_failures));
-                    let mut status = self.service.status.write().await;
-                    status.last_error = Some("host_unavailable");
-                    if let Some(recovery) = &mut status.worker_recovery {
-                        recovery.attempts = self.worker_failures;
-                    }
+            Err(error) => {
+                // A failed supervisor thread launch transfers no process ownership.
+                // Keep explicit sign-in and configuration failures operator-controlled.
+                if error == community_source::host::HostError::ThreadStartFailed
+                    && !self.paused
+                    && self.settings.enabled
+                    && self.persisted_pause.is_none()
+                    && !self.stopping()
+                {
+                    self.schedule_restart("host_unavailable", None, false).await;
                 } else {
                     self.pause("host_unavailable").await;
                 }
                 false
             }
         }
+    }
+
+    async fn schedule_restart(
+        &mut self,
+        code: &'static str,
+        fault: Option<FaultReport>,
+        cleanup_confirmed: bool,
+    ) {
+        self.worker_failures = self.worker_failures.saturating_add(1);
+        self.recovery_retry_at = Some(Instant::now() + worker_retry_delay(self.worker_failures));
+        self.paused = false;
+        let mut status = self.service.status.write().await;
+        status.paused = false;
+        status.last_error = Some(code);
+        let last_fault = fault
+            .or_else(|| status.worker_recovery.take().map(|r| r.last_fault))
+            .unwrap_or_default();
+        status.worker_recovery = Some(WorkerRecoveryStatus {
+            state: "backoff",
+            attempts: self.worker_failures,
+            next_retry_at_utc: None,
+            cleanup_confirmed,
+            last_fault,
+        });
+    }
+
+    // Keep consuming this generation's events until the supervisor proves
+    // containment. A late source barrier still wins over the watchdog.
+    async fn stop_stalled_host(&mut self, code: &'static str) {
+        if self.paused || self.persisted_pause.is_some() || self.watchdog_stop.is_some() {
+            return;
+        }
+        self.watchdog_stop = Some(code);
+        self.ready_deadline = None;
+        if let Some(host) = &self.host {
+            host.shutdown();
+        }
+        self.service.status.write().await.last_error = Some(code);
     }
 
     async fn control(&mut self, command: Command) -> Result<ControlReply, StoreError> {
@@ -754,10 +802,13 @@ impl Coordinator {
             .as_ref()
             .is_some_and(|pending| pending.started.elapsed() >= JOB_TIMEOUT)
         {
-            self.pause("job_timeout").await;
-            self.retire(CommunityRunEndReason::HostFailure).await?;
+            self.stop_stalled_host("job_timeout").await;
         }
-        if !self.settings.enabled
+        if self.ready_deadline.is_some_and(|at| Instant::now() >= at) {
+            self.stop_stalled_host("worker_start_timeout").await;
+        }
+        if self.watchdog_stop.is_some()
+            || !self.settings.enabled
             || self.paused
             || self.pending.is_some()
             || self.schedule.is_empty()
@@ -829,7 +880,11 @@ impl Coordinator {
         } else {
             self.finish_failure(CommunityFailureCode::HostUnavailable, false)
                 .await?;
-            self.pause("host_unavailable").await;
+            if error == Some(community_source::host::CommandError::Busy) {
+                self.stop_stalled_host("worker_busy").await;
+            } else {
+                self.service.status.write().await.last_error = Some("host_unavailable");
+            }
         }
         Ok(())
     }
@@ -1003,6 +1058,7 @@ impl Coordinator {
     async fn event(&mut self, event: HostEvent) -> Result<(), StoreError> {
         match event {
             HostEvent::Ready => {
+                self.ready_deadline = None;
                 self.ready = true;
                 if let Some(recovery) = &mut self.service.status.write().await.worker_recovery {
                     if recovery.state == "restarting" {
@@ -1069,9 +1125,16 @@ impl Coordinator {
                 match outcome {
                     Ok(sample) => self.finish_success(sample).await?,
                     Err(failure) => {
+                        let expired = self.watchdog_stop == Some("job_timeout")
+                            && failure.code == "operator_cancelled"
+                            && self.persisted_pause.is_none();
                         self.finish_failure(
-                            failure_code(failure.code),
-                            failure.code == "operator_cancelled",
+                            if expired {
+                                CommunityFailureCode::Timeout
+                            } else {
+                                failure_code(failure.code)
+                            },
+                            !expired && failure.code == "operator_cancelled",
                         )
                         .await?;
                         if self.persisted_pause.is_none() {
@@ -1098,6 +1161,8 @@ impl Coordinator {
                 }
                 self.record_fault(diagnostics.clone()).await?;
                 self.host = None;
+                self.ready_deadline = None;
+                let watchdog = self.watchdog_stop.take();
                 self.ready = false;
                 self.service.status.write().await.cleanup_confirmed = Some(cleanup_confirmed);
                 let contained_fault = diagnostics.worker.as_ref().is_some_and(worker_contained);
@@ -1114,7 +1179,26 @@ impl Coordinator {
                 let own_cleanup = self.quarantine_ticket == Some(self.host_generation)
                     && self.persisted_pause == Some(CommunityPauseReason::CleanupUnconfirmed);
                 let recovery_generation = self.host_generation;
-                let mut recover = replaceable
+                let local_exit = diagnostics.host_termination.as_ref().is_some_and(|t| {
+                    matches!(
+                        t.reason,
+                        HostTerminationReason::MessagePumpQuit
+                            | HostTerminationReason::MessagePumpError
+                            | HostTerminationReason::StartupFailed
+                            | HostTerminationReason::NativeHostInterrupted
+                    )
+                });
+                let clean_local_stop = (watchdog.is_some() || local_exit)
+                    && cleanup_confirmed
+                    && diagnostics.worker.as_ref().is_some_and(|w| {
+                        w.worker_tree_exited
+                            && w.containment_confirmed
+                            && w.exit_code == Some(0)
+                            && w.process_id.is_some()
+                            && w.started_at_unix_ms.is_some()
+                            && w.failure.is_none()
+                    });
+                let mut recover = (replaceable || clean_local_stop)
                     && (!self.paused || self.worker_fault_pending)
                     && (self.persisted_pause.is_none() || own_cleanup)
                     && self.settings.enabled
@@ -1153,20 +1237,12 @@ impl Coordinator {
                 }
                 self.quarantine_ticket = None;
                 if recover {
-                    self.worker_failures = self.worker_failures.saturating_add(1);
-                    self.recovery_retry_at =
-                        Some(Instant::now() + worker_retry_delay(self.worker_failures));
-                    self.paused = false;
-                    let mut status = self.service.status.write().await;
-                    status.paused = false;
-                    status.last_error = Some("worker_failed");
-                    status.worker_recovery = Some(WorkerRecoveryStatus {
-                        state: "backoff",
-                        attempts: self.worker_failures,
-                        next_retry_at_utc: None,
+                    self.schedule_restart(
+                        watchdog.unwrap_or("worker_failed"),
+                        Some(diagnostics),
                         cleanup_confirmed,
-                        last_fault: diagnostics,
-                    });
+                    )
+                    .await;
                 } else if !self.retiring && (cleanup_confirmed || replaceable) {
                     self.pause(
                         self.persisted_pause
@@ -1323,6 +1399,8 @@ impl Coordinator {
         self.quarantine_ticket = None;
         self.worker_fault_pending = false;
         self.retiring = true;
+        self.ready_deadline = None;
+        self.watchdog_stop = None;
         if let Some(pending) = &mut self.pending {
             pending.cancelled = true;
         }
@@ -1501,7 +1579,7 @@ impl Coordinator {
                 } else {
                     "paused"
                 }
-            } else if self.recovery_retry_at.is_some() {
+            } else if self.recovery_retry_at.is_some() || self.watchdog_stop.is_some() {
                 "recovering"
             } else if self.pending.is_some() {
                 "sampling"
@@ -1641,6 +1719,6 @@ fn start_host(options: HostOptions) -> Result<HostHandle, community_source::host
     {
         // Coordinator tests never start a browser or access Twitch, even on regression.
         let _ = options;
-        Err(community_source::host::HostError::Unsupported)
+        Err(community_source::host::HostError::ThreadStartFailed)
     }
 }
