@@ -306,10 +306,15 @@ fn covering_end_receipt_index_is_installed_for_fresh_and_existing_history() {
     crate::history::recompute(&mut conn).unwrap();
     let retained = raw(&conn);
     let derived = visits(&conn);
-    conn.execute_batch("DROP INDEX history_visits_end_receipt_scope;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP INDEX history_visits_end_receipt_scope; DROP INDEX observations_part_account_id;",
+    )
+    .unwrap();
     crate::history::initialize(&mut conn).unwrap();
     assert_eq!(definition(&conn), expected);
+    let plan = conn.prepare("EXPLAIN QUERY PLAN SELECT id FROM observations WHERE account=?1 AND id<?2 AND kind='part' ORDER BY id DESC LIMIT 26")
+        .unwrap().query_row(rusqlite::params!["example",100], |row| row.get::<_,String>(3)).unwrap();
+    assert!(plan.contains("observations_part_account_id"), "{plan}");
     assert_eq!(raw(&conn), retained);
     assert_eq!(visits(&conn), derived);
 }

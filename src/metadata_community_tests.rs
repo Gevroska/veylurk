@@ -494,6 +494,11 @@ async fn broadcast_accounts_probes_visits_by_account_channel_and_id() {
                 .filter(|line| line.contains("observations_account_channel_id"))
                 .count();
             assert_eq!(probes, 3, "{plan:?}");
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("history_visits_channel_until")),
+                "{plan:?}"
+            );
             assert!(plan
                 .iter()
                 .all(|line| !line.contains("observations_channel_utc")));

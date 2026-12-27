@@ -119,6 +119,7 @@ pub(crate) fn initialize(conn: &mut Connection) -> Result<(), StoreError> {
     }
     tx.execute_batch("CREATE INDEX IF NOT EXISTS observations_utc ON observations(received_at_utc,id);
         CREATE INDEX IF NOT EXISTS observations_account_utc ON observations(account,received_at_utc,id);
+        CREATE INDEX IF NOT EXISTS observations_part_account_id ON observations(account,id) WHERE kind='part';
         CREATE INDEX IF NOT EXISTS observations_channel_utc ON observations(channel,received_at_utc,id);
         CREATE TABLE IF NOT EXISTS history_model(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS history_boundaries(id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL,channel TEXT NOT NULL,after_observation_id INTEGER NOT NULL,reason TEXT NOT NULL,recorded_at TEXT NOT NULL);

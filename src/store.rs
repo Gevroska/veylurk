@@ -297,7 +297,8 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), StoreError> {
                     CREATE INDEX IF NOT EXISTS observations_relationship ON observations(channel,account,received_at);
                     CREATE INDEX IF NOT EXISTS session_channels_channel ON session_channels(channel,session_id);
                     CREATE TABLE IF NOT EXISTS collection_totals(id INTEGER PRIMARY KEY CHECK(id=1),observation_count INTEGER NOT NULL,session_count INTEGER NOT NULL);
-                    INSERT OR IGNORE INTO collection_totals SELECT 1,(SELECT COUNT(*) FROM observations),(SELECT COUNT(*) FROM sessions);
+                    INSERT INTO collection_totals SELECT 1,(SELECT COUNT(*) FROM observations),(SELECT COUNT(*) FROM sessions)
+                    WHERE NOT EXISTS(SELECT 1 FROM collection_totals WHERE id=1);
                     CREATE TABLE IF NOT EXISTS relationships(channel TEXT NOT NULL,account TEXT NOT NULL,first_observed_at TEXT NOT NULL,last_observed_at TEXT NOT NULL,observation_count INTEGER NOT NULL,PRIMARY KEY(channel,account));
                     CREATE INDEX IF NOT EXISTS relationships_account ON relationships(account,channel);")?;
     if version == 0 {

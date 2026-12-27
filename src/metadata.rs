@@ -75,12 +75,14 @@ pub async fn initialize(store: Store) -> Result<Metadata, StoreError> {
         .call_write(Operation::MetadataInitialize, |conn| {
             let transaction = conn.transaction()?;
             transaction.execute_batch(SCHEMA)?;
-            // Retained visits remain unchanged. The partial index serves both
-            // open visits and visits closed after the search window starts.
+            // The account index serves viewer searches. The channel index skips
+            // visits that cannot overlap a broadcast even if its clock moved back.
             transaction.execute_batch(&format!(
                 "CREATE INDEX IF NOT EXISTS history_visits_broadcast_prior
                  ON history_visits(account,channel,closed_at,first_observed_at,session_id)
-                 WHERE {VALID_PRIOR_VISIT};"
+                 WHERE {VALID_PRIOR_VISIT};
+                 CREATE INDEX IF NOT EXISTS history_visits_channel_until
+                 ON history_visits(channel,MAX(last_observed_at,COALESCE(closed_at,'~')),first_observed_at);"
             ))?;
             transaction.commit()?;
             Ok(())
@@ -542,10 +544,14 @@ async fn metadata_history(
 // separately labelled pre-window candidates whose session has no recorded boundary.
 // Probe each visit by account, channel and observation ID range. Scanning the
 // broadcast time window once per historical visit exhausts the query budget.
+// Positive receipts within a visit are monotonic. A backwards receipt starts
+// another visit. Keep both the last positive and a later close as candidates.
+// '~' sorts above all normalized UTC stamps, so an open visit is never excluded.
 const ACCOUNT_CTE: &str = "WITH bounds AS (SELECT *,MAX(started_at,COALESCE(?3,started_at)) AS window_start FROM metadata_broadcasts WHERE id=?1 AND (?3 IS NULL OR last_live_at>=?3) AND (?4 IS NULL OR started_at<?4)),
     eligible AS (SELECT v.*,b.started_at AS broadcast_start,b.last_live_at AS broadcast_last,b.window_start
     FROM history_visits v JOIN bounds b ON b.channel=v.channel JOIN sessions s ON s.id=v.session_id
-    WHERE (?2 IS NULL OR v.account=?2)
+    WHERE MAX(v.last_observed_at,COALESCE(v.closed_at,'~'))>=b.window_start
+    AND (?2 IS NULL OR v.account=?2)
     AND v.first_observed_at<=b.last_live_at AND (?4 IS NULL OR v.first_observed_at<?4)
     AND (EXISTS(SELECT 1 FROM observations o INDEXED BY observations_account_channel_id WHERE o.session_id=v.session_id AND o.channel=v.channel AND o.account=v.account
     AND o.id>=v.first_observation_id AND o.id<=v.last_observation_id
