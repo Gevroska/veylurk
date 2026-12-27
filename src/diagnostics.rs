@@ -410,6 +410,7 @@ impl Drop for StorageJobActivity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    Collection,
     Initialization,
     Storage,
     Shutdown,
@@ -418,6 +419,7 @@ pub enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
+    CommunityIntegrityPause,
     StorageFailure,
     SignalUnavailable,
     CommunityHostTermination,
@@ -426,6 +428,11 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
+    IntegrityCheckFailed,
+    IntegrityAccessDenied,
+    IntegrityCode,
+    IntegrityMessage,
+    IntegrityAuxiliary,
     SqliteInterrupt,
     SqliteBusy,
     SqliteLocked,
@@ -669,6 +676,35 @@ impl Diagnostics {
             sqlite_primary_code: None,
             sqlite_extended_code: None,
             os_error_code,
+            progress_interrupt_requested: false,
+            autocommit_after: None,
+            host_termination: None,
+        });
+    }
+
+    // Keep only the structural cause. Never journal response text or account data.
+    pub(crate) fn community_integrity_pause(&self, signal: community_source::IntegritySignal) {
+        use community_source::IntegritySignal;
+        self.record(Record {
+            schema_version: 1,
+            sequence: 0,
+            process_id: std::process::id(),
+            occurred_at_utc: crate::store::now(),
+            event: Event::CommunityIntegrityPause,
+            phase: Phase::Collection,
+            operation: Operation::CommunityHost,
+            job_class: None,
+            category: match signal {
+                IntegritySignal::ExplicitFailure => Category::IntegrityCheckFailed,
+                IntegritySignal::ExplicitDenial => Category::IntegrityAccessDenied,
+                IntegritySignal::ErrorCode => Category::IntegrityCode,
+                IntegritySignal::Message => Category::IntegrityMessage,
+                IntegritySignal::OtherField => Category::IntegrityAuxiliary,
+            },
+            elapsed_ms: 0,
+            sqlite_primary_code: None,
+            sqlite_extended_code: None,
+            os_error_code: None,
             progress_interrupt_requested: false,
             autocommit_after: None,
             host_termination: None,

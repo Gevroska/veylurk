@@ -227,6 +227,7 @@ pub struct ParsedSample {
 #[serde(rename_all = "snake_case")]
 pub enum IntegritySignal {
     ExplicitFailure,
+    ExplicitDenial,
     ErrorCode,
     Message,
     OtherField,
@@ -252,6 +253,13 @@ fn integrity_signal(error: &Value) -> IntegritySignal {
         )
     }) {
         IntegritySignal::ExplicitFailure
+    } else if [code, message].iter().any(|s| {
+        matches!(
+            normalize_integrity(s).as_str(),
+            "integrity_denied" | "integrity_required" | "integrity_check_denied"
+        )
+    }) {
+        IntegritySignal::ExplicitDenial
     } else if code.to_ascii_lowercase().contains("integrity") {
         IntegritySignal::ErrorCode
     } else if message.to_ascii_lowercase().contains("integrity") {
@@ -259,6 +267,23 @@ fn integrity_signal(error: &Value) -> IntegritySignal {
     } else {
         IntegritySignal::OtherField
     }
+}
+
+fn normalize_integrity(text: &str) -> String {
+    text.trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_")
+}
+
+fn integrity_outage(text: &str) -> bool {
+    matches!(
+        text,
+        "integrity_service_unavailable"
+            | "integrity_temporarily_unavailable"
+            | "integrity_service_temporarily_unavailable"
+            | "integrity_check_temporarily_unavailable"
+    )
 }
 
 // A mention of integrity alone gives no permission to retry. Accept only a
@@ -276,8 +301,11 @@ fn temporary_integrity_error(error: &Value) -> bool {
     }) {
         return false;
     }
-    let Some(ext) = error.get("extensions").and_then(Value::as_object) else {
-        return false;
+    let empty = serde_json::Map::new();
+    let ext = match fields.get("extensions") {
+        None => &empty,
+        Some(Value::Object(ext)) => ext,
+        _ => return false,
     };
     if ext
         .keys()
@@ -291,43 +319,33 @@ fn temporary_integrity_error(error: &Value) -> bool {
     {
         return false;
     }
-    let normalize = |text: &str| {
-        text.trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-            .replace([' ', '-'], "_")
-    };
     let Some(raw) = ext
         .get("code")
         .or_else(|| error.get("code"))
         .and_then(Value::as_str)
     else {
-        return false;
+        return !ext.contains_key("code")
+            && !fields.contains_key("code")
+            && fields
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|s| integrity_outage(&normalize_integrity(s)));
     };
-    let code = normalize(raw);
+    let code = normalize_integrity(raw);
     if fields.get("code").is_some_and(|v| v.as_str() != Some(raw))
         || fields.get("message").is_some_and(|v| !v.is_string())
     {
         return false;
     }
-    let message = normalize(
+    let message = normalize_integrity(
         error
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default(),
     );
-    let outage = |s: &str| {
-        matches!(
-            s,
-            "integrity_service_unavailable"
-                | "integrity_temporarily_unavailable"
-                | "integrity_service_temporarily_unavailable"
-                | "integrity_check_temporarily_unavailable"
-        )
-    };
     let retryable = ext.get("retryable").and_then(Value::as_bool) == Some(true);
-    let temporary = outage(&code)
-        || (code == "service_unavailable" && outage(&message))
+    let temporary = integrity_outage(&code)
+        || (code == "service_unavailable" && integrity_outage(&message))
         || (retryable
             && matches!(
                 code.as_str(),
@@ -335,7 +353,7 @@ fn temporary_integrity_error(error: &Value) -> bool {
             ));
     temporary
         && (message.is_empty()
-            || outage(&message)
+            || integrity_outage(&message)
             || matches!(
                 message.as_str(),
                 "service_unavailable" | "temporarily_unavailable" | "please_try_again_later"
@@ -356,26 +374,26 @@ fn unclassified_integrity_error(error: &Value) -> bool {
     }) {
         return false;
     }
-    let code = match (fields.get("extensions"), fields.get("code")) {
-        (Some(Value::Object(ext)), None) if ext.len() == 1 => ext.get("code"),
-        (None, code) => code,
+    let nested = match fields.get("extensions") {
+        Some(Value::Object(ext)) if ext.keys().all(|key| key == "code") => ext.get("code"),
+        None => None,
         _ => return false,
     };
-    let neutral = |value: &Value| {
-        value.as_str().is_some_and(|s| {
-            matches!(
-                s.trim()
-                    .to_ascii_lowercase()
-                    .replace([' ', '-'], "_")
-                    .as_str(),
-                "integrity"
-                    | "integrity_error"
-                    | "integrity_check_error"
-                    | "unknown_integrity_error"
-            )
+    // Twitch may put the same neutral label in the message, the code, or both.
+    // Every supplied value must independently be neutral.
+    let labels = [nested, fields.get("code"), fields.get("message")];
+    labels.iter().any(Option::is_some)
+        && labels.into_iter().flatten().all(|value| {
+            value.as_str().is_some_and(|s| {
+                matches!(
+                    normalize_integrity(s).as_str(),
+                    "integrity"
+                        | "integrity_error"
+                        | "integrity_check_error"
+                        | "unknown_integrity_error"
+                )
+            })
         })
-    };
-    code.is_some_and(neutral) && fields.get("message").is_none_or(neutral)
 }
 
 fn rate_limit_signal(error: &Value) -> bool {
@@ -398,7 +416,7 @@ fn source_error(errors: &[Value], signal: &mut Option<IntegritySignal>) -> Failu
             return Failure::IntegrityUnavailable;
         }
         if unclassified_integrity_error(error) {
-            *signal = Some(IntegritySignal::ErrorCode);
+            *signal = Some(integrity_signal(error));
             return Failure::IntegrityUnknown;
         }
     }
@@ -743,6 +761,10 @@ mod tests {
             ),
             (
                 json!({"extensions":{"code":"integrity_required"}}),
+                IntegritySignal::ExplicitDenial,
+            ),
+            (
+                json!({"extensions":{"code":"unknown_integrity_marker"}}),
                 IntegritySignal::ErrorCode,
             ),
             (
@@ -750,6 +772,10 @@ mod tests {
                 IntegritySignal::Message,
             ),
             (json!({"path":["integrity"]}), IntegritySignal::OtherField),
+            (
+                json!({"extensions":{"code":"integrity_denied"}}),
+                IntegritySignal::ExplicitDenial,
+            ),
         ] {
             let body = serde_json::to_vec(&json!([{}, {"errors":[error]}])).unwrap();
             let mut signal = None;
@@ -771,6 +797,13 @@ mod tests {
         };
         let generic = json!({"extensions":{"code":"INTEGRITY_ERROR"}});
         assert_eq!(parse(json!([generic]), 200), Failure::IntegrityUnknown);
+        for error in [
+            json!({"message":"Integrity error."}),
+            json!({"message":"Integrity check error", "extensions":{}}),
+            json!({"code":"INTEGRITY_ERROR","extensions":{"code":"integrity_error"}}),
+        ] {
+            assert_eq!(parse(json!([error]), 200), Failure::IntegrityUnknown);
+        }
         assert_eq!(parse(json!([generic]), 429), Failure::RateLimited);
         assert_eq!(
             parse(json!([generic,{"message":"Too many requests"}]), 200),
@@ -786,6 +819,9 @@ mod tests {
         for error in [
             json!({"extensions":{"code":"integrity_error","retryable":false}}),
             json!({"extensions":{"code":"integrity_error","status":403}}),
+            json!({"message":"Integrity error.", "extensions":{"retryable":false}}),
+            json!({"message":"Integrity error.", "code":"INTEGRITY_FAILED"}),
+            json!({"message":"Integrity service unavailable.", "extensions":{"code":null}}),
             json!({"extensions":{"code":"integrity_error"},"message":"Access denied"}),
             json!({"extensions":{"code":"integrity_error"},"message":"Integrity check failed"}),
             json!({"extensions":{"code":"integrity_denied"}}),
@@ -803,6 +839,13 @@ mod tests {
             parse_response(&body, &request(), status).unwrap_err()
         };
         let retry = json!({"extensions":{"code":"integrity_denied","retryable":true}});
+        for error in [
+            json!({"message":"Integrity service temporarily unavailable."}),
+            json!({"code":"INTEGRITY_SERVICE_UNAVAILABLE"}),
+            json!({"message":"Integrity check temporarily unavailable", "extensions":{"status":503}}),
+        ] {
+            assert_eq!(parse(json!([error]), 200), Failure::IntegrityUnavailable);
+        }
         let outage = json!({"message":"Integrity service temporarily unavailable.", "extensions":{"code":"SERVICE_UNAVAILABLE","status":503}});
         for error in [&retry, &outage] {
             let failure = parse(json!([error]), 200);

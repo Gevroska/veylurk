@@ -1037,6 +1037,11 @@ impl Coordinator {
                             || !community_source::host::is_source_denial(incoming.code)))
             });
             if !keep_previous {
+                if incoming.code == "integrity_denied" {
+                    if let Some(signal) = incoming.integrity_signal {
+                        self.service.store.record_community_integrity_pause(signal);
+                    }
+                }
                 status.primary_failure = Some(incoming);
             }
         }

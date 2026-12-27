@@ -2396,11 +2396,31 @@ async fn integrity_evidence_supersedes_stale_navigation_and_survives_worker_fail
         Some(primary_fixture("navigation_failed", 1));
     runner
         .record_fault(FaultReport {
+            primary_failure: Some(denial.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let diagnostic = store.diagnostics().latest.unwrap();
+    assert_eq!(
+        diagnostic.event,
+        crate::diagnostics::Event::CommunityIntegrityPause
+    );
+    assert_eq!(
+        diagnostic.category,
+        crate::diagnostics::Category::IntegrityCheckFailed
+    );
+    runner
+        .record_fault(FaultReport {
             primary_failure: Some(denial),
             ..Default::default()
         })
         .await
         .unwrap();
+    assert_eq!(
+        store.diagnostics().latest.unwrap().sequence,
+        diagnostic.sequence
+    );
     runner
         .record_fault(FaultReport {
             primary_failure: Some(primary_fixture("worker_failed", 3)),

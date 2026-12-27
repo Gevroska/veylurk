@@ -407,6 +407,13 @@ impl Store {
         self.activity.snapshot()
     }
 
+    pub(crate) fn record_community_integrity_pause(
+        &self,
+        signal: community_source::IntegritySignal,
+    ) {
+        self.diagnostics.community_integrity_pause(signal);
+    }
+
     pub(crate) fn record_community_host_termination(
         &self,
         termination: community_source::host::HostTermination,

@@ -72,7 +72,14 @@ fn count(map: &mut BTreeMap<String, usize>, reason: &str) {
     *map.entry(reason.into()).or_default() += 1;
 }
 fn ratio(n: usize, d: usize) -> Option<f64> {
-    (d > 0).then(|| n as f64 / d as f64)
+    mean(n as f64, d)
+}
+fn mean(sum: f64, count: usize) -> Option<f64> {
+    if count == 0 {
+        None
+    } else {
+        Some(sum / count as f64)
+    }
 }
 
 // SplitMix64: algorithm and seeds are part of the frozen experiment protocol.
@@ -168,8 +175,8 @@ impl Scores {
     }
     fn metrics(&self) -> [Option<f64>; 7] {
         [
-            (self.scored > 0).then(|| self.brier / self.scored as f64),
-            (self.scored > 0).then(|| self.log_loss / self.scored as f64),
+            mean(self.brier, self.scored),
+            mean(self.log_loss, self.scored),
             ratio(self.present_errors, self.strong_present),
             ratio(self.absent_errors, self.strong_absent),
             ratio(self.strong_present + self.strong_absent, self.points),
@@ -241,7 +248,7 @@ fn summarize(groups: &[Scores], deadline: Instant) -> Value {
             "no_result":ratio(sum.no_result,sum.points),"numerical_probability":ratio(sum.scored,sum.points)},
         "metrics": metrics, "reliability_bins": sum.bins.iter().enumerate().map(|(i,b)| json!({
             "lower_inclusive": i as f64/10., "upper": (i+1) as f64/10., "upper_inclusive": i==9,
-            "count": b.n, "mean_probability": (b.n>0).then(|| b.probability/b.n as f64),
+            "count": b.n, "mean_probability": mean(b.probability,b.n),
             "observed_fraction": ratio(b.truth,b.n)})).collect::<Vec<_>>(),
         "uncertainty": {"method": "whole_dependency_group_percentile_bootstrap_descriptive",
             "replicates_requested": BOOTSTRAPS, "replicates_completed": replicates,
