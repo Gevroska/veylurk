@@ -545,6 +545,7 @@ pub struct Tracker {
     candidates: Vec<Candidate>,
     events: usize,
     body_taken: bool,
+    previous_error: Option<(String, f64, Failure, Option<crate::IntegritySignal>)>,
     timing_failure: Option<TimingFailure>,
 }
 
@@ -564,6 +565,7 @@ impl Tracker {
             candidates: Vec::new(),
             events: 0,
             body_taken: false,
+            previous_error: None,
             timing_failure: None,
         }
     }
@@ -622,6 +624,11 @@ impl Tracker {
         else {
             return Ok(());
         };
+        if let Some((id, finished, ..)) = &self.previous_error {
+            if *id == value.request_id || value.timestamp < *finished {
+                return Err("ambiguous_native_source");
+            }
+        }
         if self
             .candidates
             .iter()
@@ -836,7 +843,50 @@ impl Tracker {
         if ready.id != id {
             return Err("native_body_identity_mismatch");
         }
+        if self.previous_error.is_some() && ready.provenance.transport != "network_response" {
+            return Err("ambiguous_native_source");
+        }
         Ok(ready)
+    }
+
+    /// Keep the original frame, trigger, event budget and deadline. Only the
+    /// site itself can initiate another request in this observation window.
+    pub fn await_site_response(
+        &mut self,
+        generation: u64,
+        id: &str,
+        failure: Failure,
+        signal: Option<crate::IntegritySignal>,
+    ) -> bool {
+        if self.previous_error.is_some()
+            || !matches!(
+                failure,
+                Failure::IntegrityUnknown | Failure::IntegrityUnavailable
+            )
+        {
+            return false;
+        }
+        let Ok(body) = self.complete_body(generation, id) else {
+            return false;
+        };
+        if body.provenance.transport != "network_response" {
+            return false;
+        }
+        self.previous_error = Some((
+            body.id,
+            body.provenance.finished_monotonic_seconds,
+            failure,
+            signal,
+        ));
+        self.candidates.clear();
+        self.body_taken = false;
+        true
+    }
+
+    pub fn deferred_error(&self) -> Option<(Failure, Option<crate::IntegritySignal>)> {
+        self.previous_error
+            .as_ref()
+            .map(|(_, _, error, signal)| (*error, *signal))
     }
 
     pub fn timing_failure(&self, code: &'static str) -> Option<TimingFailure> {
@@ -1565,6 +1615,50 @@ mod tests {
         assert!(!gate.started(MAX_NAVIGATION_IDS as u64));
         assert!(!gate.has_started());
         assert_eq!(gate.seen_ids.len(), MAX_NAVIGATION_IDS);
+    }
+
+    #[test]
+    fn site_follow_up_requires_one_fresh_non_overlapping_network_response() {
+        for disk in [Some(false), Some(true), None] {
+            let mut tracker = Tracker::new(2, "test".into(), "top".into(), SourcePage::FullChannel);
+            tracker.set_trigger(100_000.0).unwrap();
+            tracker.request(2, req("first", 101.0)).unwrap();
+            tracker.response(2, resp("first", Some(false))).unwrap();
+            tracker.finished(2, finish("first")).unwrap();
+            tracker.take_ready().unwrap().unwrap();
+            for error in [
+                Failure::IntegrityDenied,
+                Failure::RateLimited,
+                Failure::ChallengeDenied,
+                Failure::AuthenticationDenied,
+            ] {
+                assert!(!tracker.await_site_response(2, "first", error, None));
+            }
+            assert!(!tracker.await_site_response(1, "first", Failure::IntegrityUnknown, None));
+            assert!(tracker.await_site_response(2, "first", Failure::IntegrityUnknown, None));
+            assert_eq!(
+                tracker.deferred_error(),
+                Some((Failure::IntegrityUnknown, None))
+            );
+            assert!(tracker.take_ready().unwrap().is_none());
+            assert!(tracker.request(2, req("overlap", 102.0)).is_err());
+            let mut request = req("second", 102.0);
+            request.timestamp += 1.0;
+            tracker.request(2, request).unwrap();
+            let mut response = resp("second", disk);
+            response.timestamp += 1.0;
+            tracker.response(2, response).unwrap();
+            let mut finished = finish("second");
+            finished.timestamp += 1.0;
+            tracker.finished(2, finished).unwrap();
+            tracker.take_ready().unwrap().unwrap();
+            assert!(tracker.complete_body(2, "first").is_err());
+            assert_eq!(
+                tracker.complete_body(2, "second").is_ok(),
+                disk == Some(false)
+            );
+            assert!(!tracker.await_site_response(2, "second", Failure::IntegrityUnavailable, None));
+        }
     }
 
     #[test]

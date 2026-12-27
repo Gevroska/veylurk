@@ -582,6 +582,28 @@ impl App {
         if self.state.borrow().closing_at.is_some() || self.state.borrow().recycling_at.is_some() {
             return;
         }
+        // A timeout while waiting for the site must retain the original
+        // cooldown. A new denial, cancellation or user pause takes priority.
+        let (code, integrity_signal) = if pauses_community
+            || !matches!(
+                code,
+                "native_sample_timeout"
+                    | "community_panel_timeout"
+                    | "ambiguous_native_source"
+                    | "native_body_unavailable"
+                    | "native_loading_failed"
+            ) {
+            (code, integrity_signal)
+        } else {
+            self.state
+                .borrow()
+                .tracker
+                .as_ref()
+                .and_then(Tracker::deferred_error)
+                .map_or((code, integrity_signal), |(error, signal)| {
+                    (error.code(), signal)
+                })
+        };
         let recoverable_without_browser = matches!(
             code,
             "operator_cancelled" | "sample_queue_deadline" | "community_paused"
@@ -2368,6 +2390,23 @@ impl App {
                     }
                     Ok(parsed) => app.accept_sample(parsed, &verified, received_at_unix_ms),
                     Err(failure) if app.service.is_some() => {
+                        let waiting = {
+                            let mut state = app.state.borrow_mut();
+                            matches!(
+                                state.popout_phase,
+                                PopoutPhase::AwaitingPanel | PopoutPhase::AwaitingBody
+                            ) && state.tracker.as_mut().is_some_and(|tracker| {
+                                tracker.await_site_response(
+                                    generation,
+                                    &verified.id,
+                                    failure,
+                                    signal,
+                                )
+                            })
+                        };
+                        if waiting {
+                            return Ok(());
+                        }
                         app.service_failure_detail(failure.code(), failure.is_denial(), signal);
                     }
                     Err(failure) => app.sample_failure(failure),

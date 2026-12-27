@@ -632,45 +632,34 @@ fn stamp(value: &str) -> Result<String, StoreError> {
 }
 
 impl Store {
-    pub(crate) async fn community_pending_recheck(
+    /// Only consecutive committed failures of the same kind extend the wait.
+    /// A durable source pause is separate and always takes precedence.
+    pub(crate) async fn community_retry_tail(
         &self,
-    ) -> Result<Option<(String, String)>, StoreError> {
-        self.call_read(Operation::Query, |conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT channel,completed_at_utc FROM community_samples
-                 WHERE id=(SELECT MAX(id) FROM community_samples)
-                   AND outcome='failed' AND failure_code=?1",
-                    [CommunityFailureCode::IntegrityUnknown.code()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?)
-        })
-        .await
-    }
-
-    /// Restore the cooldown from committed attempts only. Never reinterpret
-    /// historical integrity denials or change the owner's durable pause.
-    pub(crate) async fn community_outage_tail(&self) -> Result<Option<(String, u32)>, StoreError> {
-        self.call_read(Operation::Query, |conn| {
+        code: CommunityFailureCode,
+    ) -> Result<Option<(String, String, u32)>, StoreError> {
+        self.call_read(Operation::Query, move |conn| {
             let mut query = conn.prepare(
-                "SELECT outcome, failure_code, completed_at_utc FROM community_samples ORDER BY id DESC LIMIT 4"
+                "SELECT outcome, failure_code, completed_at_utc, channel
+                 FROM community_samples ORDER BY id DESC LIMIT 4",
             )?;
             let mut rows = query.query([])?;
             let mut latest = None;
             let mut count = 0;
             while let Some(row) = rows.next()? {
-                if row.get::<_, String>(0)? != "failed" ||
-                    row.get::<_, Option<String>>(1)?.as_deref() != Some(CommunityFailureCode::IntegrityUnavailable.code()) {
+                if row.get::<_, String>(0)? != "failed"
+                    || row.get::<_, Option<String>>(1)?.as_deref() != Some(code.code())
+                {
                     break;
                 }
                 if latest.is_none() {
-                    latest = Some(row.get::<_, String>(2)?);
+                    latest = Some((row.get::<_, String>(3)?, row.get::<_, String>(2)?));
                 }
                 count += 1;
             }
-            Ok(latest.map(|at| (at, count)))
-        }).await
+            Ok(latest.map(|(channel, at)| (channel, at, count)))
+        })
+        .await
     }
 
     pub async fn community_pause(&self) -> Result<Option<CommunityPauseReason>, StoreError> {

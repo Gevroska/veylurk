@@ -396,8 +396,11 @@ fn unclassified_integrity_error(error: &Value) -> bool {
                     normalize_integrity(s).as_str(),
                     "integrity"
                         | "integrity_error"
+                        | "integrityerror"
                         | "integrity_check_error"
+                        | "integritycheckerror"
                         | "unknown_integrity_error"
+                        | "unknownintegrityerror"
                 )
             })
         })
@@ -860,6 +863,9 @@ mod tests {
             json!({"message":"Integrity error."}),
             json!({"message":"Integrity check error", "extensions":{}}),
             json!({"code":"INTEGRITY_ERROR","extensions":{"code":"integrity_error"}}),
+            json!({"extensions":{"code":"IntegrityError"}}),
+            json!({"message":"Integrity check error","extensions":{"code":"IntegrityCheckError"}}),
+            json!({"code":"UnknownIntegrityError"}),
         ] {
             assert_eq!(parse(json!([error]), 200), Failure::IntegrityUnknown);
         }

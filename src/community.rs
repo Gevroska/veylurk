@@ -23,7 +23,10 @@ const START_GAP: Duration = Duration::from_secs(30);
 const JOB_TIMEOUT: Duration = Duration::from_secs(85);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_REPLY_TIMEOUT: Duration = Duration::from_secs(14);
-const INTEGRITY_RECHECK_WAIT: Duration = Duration::from_secs(3600);
+
+fn integrity_recheck_delay(count: u32) -> Duration {
+    Duration::from_secs(3600 * (1u64 << count.saturating_sub(1).min(3)))
+}
 
 fn remaining_wait(at: &str, wait: Duration) -> Duration {
     let elapsed = chrono::DateTime::parse_from_rfc3339(at)
@@ -159,7 +162,7 @@ pub struct Coordinator {
     schedule: BTreeMap<String, Schedule>,
     next_start: Instant,
     integrity_outages: u32,
-    integrity_recheck: Option<String>,
+    integrity_recheck: Option<(String, u32)>,
     job_id: u64,
     retiring: bool,
     // All recovery work runs in this coordinator, never in a detached timer.
@@ -305,22 +308,27 @@ impl Community {
     ) -> Result<(Self, Coordinator), StoreError> {
         let settings = store.community_settings().await?;
         let persisted_pause = store.community_pause().await?;
-        let (wait, integrity_outages, integrity_recheck) =
-            match store.community_pending_recheck().await? {
-                Some((channel, at)) => (
-                    remaining_wait(&at, INTEGRITY_RECHECK_WAIT),
-                    0,
-                    Some(channel),
+        let (wait, integrity_outages, integrity_recheck) = match store
+            .community_retry_tail(CommunityFailureCode::IntegrityUnknown)
+            .await?
+        {
+            Some((channel, at, count)) => (
+                remaining_wait(&at, integrity_recheck_delay(count)),
+                0,
+                Some((channel, count)),
+            ),
+            None => match store
+                .community_retry_tail(CommunityFailureCode::IntegrityUnavailable)
+                .await?
+            {
+                Some((_, at, count)) => (
+                    remaining_wait(&at, integrity_outage_delay(count)),
+                    count,
+                    None,
                 ),
-                None => match store.community_outage_tail().await? {
-                    Some((at, count)) => (
-                        remaining_wait(&at, integrity_outage_delay(count)),
-                        count,
-                        None,
-                    ),
-                    None => (Duration::ZERO, 0, None),
-                },
-            };
+                None => (Duration::ZERO, 0, None),
+            },
+        };
         let status = Arc::new(RwLock::new(Status {
             settings,
             state: if persisted_pause.is_some() {
@@ -1343,12 +1351,7 @@ impl Coordinator {
         code: CommunityFailureCode,
         cancelled: bool,
     ) -> Result<(), StoreError> {
-        // A second ambiguous result terminates this automatic recheck. Commit
-        // the pause first, even if the terminal sample write subsequently fails.
         let ambiguous = !cancelled && code == CommunityFailureCode::IntegrityUnknown;
-        if ambiguous && self.pending.is_some() && self.integrity_recheck.is_some() {
-            self.pause_source("integrity_denied").await?;
-        }
         let Some(pending) = self.pending.as_ref() else {
             return Ok(());
         };
@@ -1373,11 +1376,17 @@ impl Coordinator {
             .await?;
         let pending = self.pending.take().ok_or(StoreError::Invalid)?;
         self.next_start = self.next_start.max(Instant::now() + START_GAP);
-        // Only a committed temporary service failure can start this timer.
-        // next_start is shared by all rooms and never releases a source pause.
+        // Only committed neutral errors extend the global recheck timer.
+        // The timer never releases a source pause.
         if ambiguous && !self.paused && self.persisted_pause.is_none() {
-            self.integrity_recheck = Some(pending.channel.clone());
-            self.next_start = self.next_start.max(Instant::now() + INTEGRITY_RECHECK_WAIT);
+            let count = self
+                .integrity_recheck
+                .as_ref()
+                .map_or(1, |(_, n)| (n + 1).min(4));
+            self.integrity_recheck = Some((pending.channel.clone(), count));
+            self.next_start = self
+                .next_start
+                .max(Instant::now() + integrity_recheck_delay(count));
             self.integrity_outages = 0;
         } else if !cancelled && code == CommunityFailureCode::IntegrityUnavailable {
             self.integrity_recheck = None;
@@ -1502,7 +1511,7 @@ impl Coordinator {
 
     fn recheck_room(&self) -> Option<(&String, &Schedule)> {
         self.schedule
-            .get_key_value(self.integrity_recheck.as_ref()?)
+            .get_key_value(&self.integrity_recheck.as_ref()?.0)
     }
 
     async fn refresh_status(&mut self) {

@@ -141,7 +141,7 @@ async fn busy_worker_restarts_only_after_supervisor_cleanup() {
 }
 
 #[tokio::test]
-async fn neutral_integrity_error_rechecks_once_after_restart_and_stops_on_repeat() {
+async fn neutral_integrity_errors_back_off_across_restarts_until_a_real_denial() {
     let (dir, store, mut runner) = pending_fixture().await;
     runner.settings.enabled = true;
     let error = |job_id| HostEvent::SampleCompleted {
@@ -154,7 +154,7 @@ async fn neutral_integrity_error_rechecks_once_after_restart_and_stops_on_repeat
     };
     runner.event(error(1)).await.unwrap();
     assert_eq!(store.community_pause().await.unwrap(), None);
-    assert_eq!(runner.integrity_recheck.as_deref(), Some("example"));
+    assert_eq!(runner.integrity_recheck, Some(("example".into(), 1)));
     let (_, mut restored) = Community::initialize(store.clone(), dir.path().join("profile"))
         .await
         .unwrap();
@@ -174,6 +174,29 @@ async fn neutral_integrity_error_rechecks_once_after_restart_and_stops_on_repeat
     restored.next_start = Instant::now();
     assert!(restored.prepare_sample("example".into()).await.unwrap());
     restored.event(error(1)).await.unwrap();
+    assert!(!restored.paused);
+    assert_eq!(store.community_pause().await.unwrap(), None);
+    assert!(restored.next_start > Instant::now() + Duration::from_secs(7100));
+    let (_, mut restored) = Community::initialize(store.clone(), dir.path().join("profile"))
+        .await
+        .unwrap();
+    restored.settings.enabled = true;
+    restored.sync_channels(&["example".into()]);
+    assert_eq!(restored.integrity_recheck, Some(("example".into(), 2)));
+    assert!(restored.next_start > Instant::now() + Duration::from_secs(7100));
+    restored.next_start = Instant::now();
+    assert!(restored.prepare_sample("example".into()).await.unwrap());
+    restored
+        .event(HostEvent::SampleCompleted {
+            job_id: 1,
+            channel: "example".into(),
+            outcome: Err(community_source::host::SourceFailure {
+                code: "integrity_denied",
+                pauses_community: true,
+            }),
+        })
+        .await
+        .unwrap();
     assert!(restored.paused);
     assert_eq!(
         store.community_pause().await.unwrap(),
@@ -190,8 +213,26 @@ async fn neutral_integrity_error_rechecks_once_after_restart_and_stops_on_repeat
     assert_eq!(final_runner.host_start_attempts, 0);
 }
 
+#[test]
+fn neutral_rechecks_are_capped_at_eight_hours() {
+    for (n, hours) in [
+        (0, 1),
+        (1, 1),
+        (2, 2),
+        (3, 4),
+        (4, 8),
+        (5, 8),
+        (u32::MAX, 8),
+    ] {
+        assert_eq!(
+            integrity_recheck_delay(n),
+            Duration::from_secs(hours * 3600)
+        );
+    }
+}
+
 #[tokio::test]
-async fn a_verified_success_clears_the_single_integrity_recheck() {
+async fn a_verified_success_clears_the_integrity_recheck() {
     let (_dir, store, mut runner) = pending_fixture().await;
     runner.settings.enabled = true;
     runner
@@ -206,7 +247,13 @@ async fn a_verified_success_clears_the_single_integrity_recheck() {
     sample.received_at_unix_ms = Utc::now().timestamp_millis();
     runner.finish_success(sample).await.unwrap();
     assert!(runner.integrity_recheck.is_none());
-    assert_eq!(store.community_pending_recheck().await.unwrap(), None);
+    assert_eq!(
+        store
+            .community_retry_tail(CommunityFailureCode::IntegrityUnknown)
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(store.community_pause().await.unwrap(), None);
 }
 
@@ -256,7 +303,13 @@ async fn transient_integrity_outage_waits_across_rooms_and_restart_then_recovers
     sample.received_at_unix_ms = Utc::now().timestamp_millis();
     runner.finish_success(sample).await.unwrap();
     assert_eq!(runner.integrity_outages, 0);
-    assert_eq!(store.community_outage_tail().await.unwrap(), None);
+    assert_eq!(
+        store
+            .community_retry_tail(CommunityFailureCode::IntegrityUnavailable)
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(runner.service.status.read().await.last_error, None);
 }
 
