@@ -214,6 +214,8 @@ struct State {
     auto_stage: Option<AutoStage>,
     player_gate: sampling::PlayerGate,
     pending_sample: Option<(crate::ParsedSample, BodyRequest, i64)>,
+    // Stays set through observer shutdown and final signed-in UI validation.
+    site_check_pending: bool,
     trigger_pending: bool,
     trigger_deadline: Option<sampling::TriggerDeadline>,
     controller_epoch: u64,
@@ -582,6 +584,16 @@ impl App {
         if self.state.borrow().closing_at.is_some() || self.state.borrow().recycling_at.is_some() {
             return;
         }
+        let (code, pauses_community, integrity_signal) =
+            if self.state.borrow().site_check_pending && !pauses_community {
+                (
+                    "integrity_denied",
+                    true,
+                    Some(crate::IntegritySignal::Challenge),
+                )
+            } else {
+                (code, pauses_community, integrity_signal)
+            };
         // A timeout while waiting for the site must retain the original
         // cooldown. A new denial, cancellation or user pause takes priority.
         let (code, integrity_signal) = if pauses_community
@@ -1332,6 +1344,21 @@ impl App {
     }
 
     fn cancel_round(&self) {
+        // A navigation or shutdown may interrupt a check before the normal
+        // failure path runs. Preserve the barrier in the terminal report.
+        let interrupted = {
+            let mut state = self.state.borrow_mut();
+            std::mem::take(&mut state.site_check_pending)
+        };
+        if interrupted {
+            let mut state = self.state.borrow_mut();
+            state.denied = true;
+            state.fault.source_barrier = Some(crate::host::SourceBarrier {
+                code: "integrity_denied",
+            });
+            drop(state);
+            self.publish_fault();
+        }
         let mut state = self.state.borrow_mut();
         state.generation += 1;
         state.armed_until = None;
@@ -2405,6 +2432,9 @@ impl App {
                             })
                         };
                         if waiting {
+                            if failure == Failure::IntegrityDenied {
+                                app.state.borrow_mut().site_check_pending = true;
+                            }
                             return Ok(());
                         }
                         app.service_failure_detail(failure.code(), failure.is_denial(), signal);
@@ -2588,19 +2618,22 @@ impl App {
     ) {
         if let Some(service) = &self.service {
             let active = service.active.borrow_mut().take();
-            self.cancel_round();
-            self.state.borrow_mut().auto_stage = None;
-            if let Some(job) = active {
-                let accepted = service.bridge.control.complete(
+            let accepted = active.is_some_and(|job| {
+                service.bridge.control.complete(
                     job.ticket,
                     Ok(SourceSample::from_parsed(parsed, body, received_at_unix_ms)),
-                );
-                if accepted {
-                    // Retire the source page during the global completion gap.
-                    // Cleanup cannot replace the already accepted success.
-                    self.state.borrow_mut().recycling_success = true;
-                    self.begin_recycle();
-                }
+                )
+            });
+            if accepted {
+                self.state.borrow_mut().site_check_pending = false;
+            }
+            self.cancel_round();
+            self.state.borrow_mut().auto_stage = None;
+            if accepted {
+                // Retire the source page during the global completion gap.
+                // Cleanup cannot replace the already accepted success.
+                self.state.borrow_mut().recycling_success = true;
+                self.begin_recycle();
             }
             return;
         }
@@ -4939,6 +4972,46 @@ mod lifecycle_tests {
         assert!(app.state.borrow().recycling_at.is_none());
         assert!(app.state.borrow().browser.diagnostics.normal_exit_observed);
         assert_eq!(app.state.borrow().browser.diagnostics.controller_epoch, 3);
+    }
+
+    #[test]
+    fn unresolved_site_check_stops_on_timeout_navigation_or_cancellation() {
+        for reason in [
+            "native_sample_timeout",
+            "navigation_changed",
+            "operator_cancelled",
+            "authentication_denied",
+        ] {
+            let (handle, app) = fixture();
+            activate_sample(&handle, &app, 42);
+            app.state.borrow_mut().site_check_pending = true;
+            if reason == "navigation_changed" {
+                app.state.borrow_mut().armed_until = Some(Instant::now() + Duration::from_secs(10));
+                app.navigation_changed();
+            } else {
+                app.service_failure(reason, reason == "authentication_denied");
+            }
+            let report = handle.fault_report();
+            let expected = if reason == "authentication_denied" {
+                reason
+            } else {
+                "integrity_denied"
+            };
+            assert_eq!(report.source_barrier.unwrap().code, expected);
+            assert!(!app.state.borrow().site_check_pending);
+            assert!(handle.try_sample(43, "room").is_err());
+        }
+    }
+
+    #[test]
+    fn accepted_site_response_finishes_without_a_pause() {
+        let (handle, app) = fixture();
+        activate_sample(&handle, &app, 43);
+        app.state.borrow_mut().site_check_pending = true;
+        deliver_sample(&app);
+        expect_success(&handle, 43);
+        assert!(!app.state.borrow().site_check_pending);
+        assert!(handle.fault_report().source_barrier.is_none());
     }
 
     #[test]

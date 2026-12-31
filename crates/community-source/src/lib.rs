@@ -370,6 +370,10 @@ fn temporary_integrity_error(error: &Value) -> bool {
 // Only neutral error labels qualify. An actual refusal, a failed check,
 // instructions from the service or ambiguous extra fields stay protected.
 fn unclassified_integrity_error(error: &Value) -> bool {
+    integrity_labels_match(error, false)
+}
+
+fn integrity_labels_match(error: &Value, site_check: bool) -> bool {
     let Some(fields) = error.as_object() else {
         return false;
     };
@@ -386,14 +390,16 @@ fn unclassified_integrity_error(error: &Value) -> bool {
         None => None,
         _ => return false,
     };
-    // Twitch may put the same neutral label in the message, the code, or both.
-    // Every supplied value must independently be neutral.
+    // Every supplied label must match. A failed check is only an intermediate
+    // result when the same operation also requests a first-party site check.
     let labels = [nested, fields.get("code"), fields.get("message")];
     labels.iter().any(Option::is_some)
         && labels.into_iter().flatten().all(|value| {
             value.as_str().is_some_and(|s| {
+                let normalized = normalize_integrity(s);
+                let label = normalized.as_str();
                 matches!(
-                    normalize_integrity(s).as_str(),
+                    label,
                     "integrity"
                         | "integrity_error"
                         | "integrityerror"
@@ -401,7 +407,13 @@ fn unclassified_integrity_error(error: &Value) -> bool {
                         | "integritycheckerror"
                         | "unknown_integrity_error"
                         | "unknownintegrityerror"
-                )
+                ) || (site_check
+                    && matches!(
+                        label,
+                        "integritycheckfailed"
+                            | "integrity_check_failed"
+                            | "failed_integrity_check"
+                    ))
             })
         })
 }
@@ -475,6 +487,21 @@ pub fn parse_response(
     parse_response_detail(bytes, selection, status, &mut None)
 }
 
+// An envelope check may be an intermediate step in Twitch's own UI.
+// Never wait through an independent refusal, rate limit or additional task.
+fn isolated_site_check(item: &Value) -> bool {
+    let Some(errors) = item.get("errors") else {
+        return true;
+    };
+    let Some(errors) = errors.as_array() else {
+        return false;
+    };
+    let [error] = errors.as_slice() else {
+        return errors.is_empty();
+    };
+    integrity_labels_match(error, true)
+}
+
 fn parse_response_detail(
     bytes: &[u8],
     selection: &Selection,
@@ -515,7 +542,18 @@ fn parse_response_detail(
             .and_then(Value::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("integrity"))
         {
-            *signal = Some(IntegritySignal::Challenge);
+            if item
+                .get("errors")
+                .and_then(Value::as_array)
+                .is_some_and(|errors| errors.iter().any(rate_limit_signal))
+            {
+                return Err(Failure::RateLimited);
+            }
+            *signal = Some(if isolated_site_check(item) {
+                IntegritySignal::Challenge
+            } else {
+                IntegritySignal::ExplicitDenial
+            });
             return Err(Failure::IntegrityDenied);
         }
         return Err(Failure::ChallengeDenied);
@@ -778,6 +816,45 @@ mod tests {
         assert!(!output.contains("bot_one"));
         assert!(!output.contains("Kamet0"));
         assert_eq!(evidence.samples[1].source_error_count, 0);
+    }
+
+    #[test]
+    fn only_isolated_integrity_checks_can_wait_for_the_site() {
+        let parse = |errors: Value| {
+            let body = serde_json::to_vec(&json!([{}, {
+                "extensions":{"challenge":{"type":"integrity"}}, "errors":errors
+            }]))
+            .unwrap();
+            let mut signal = None;
+            let failure = parse_response_detail(&body, &request(), 200, &mut signal).unwrap_err();
+            assert!(failure.is_denial());
+            (failure, signal)
+        };
+        let check = json!({"message":"failed integrity check", "extensions":{"code":"IntegrityCheckFailed"}});
+        assert_eq!(
+            parse(json!([check])),
+            (Failure::IntegrityDenied, Some(IntegritySignal::Challenge))
+        );
+        assert_eq!(
+            parse(json!([check, {"message":"rate limit"}])),
+            (Failure::RateLimited, None)
+        );
+        for errors in [
+            json!([check, {"message":"Access denied"}]),
+            json!([{"message":"Verify you are human"}]),
+            json!([{"extensions":{"code":"IntegrityCheckFailed","retryable":false}}]),
+            json!([{"extensions":{"code":"IntegrityDenied"}}]),
+            json!([{"message":"Unauthorized","extensions":{"code":"IntegrityCheckFailed"}}]),
+            json!({"code":"IntegrityCheckFailed"}),
+        ] {
+            assert_eq!(
+                parse(errors),
+                (
+                    Failure::IntegrityDenied,
+                    Some(IntegritySignal::ExplicitDenial)
+                )
+            );
+        }
     }
 
     #[test]

@@ -858,11 +858,15 @@ impl Tracker {
         failure: Failure,
         signal: Option<crate::IntegritySignal>,
     ) -> bool {
+        let site_check = self.source_page == SourcePage::PopoutChat
+            && failure == Failure::IntegrityDenied
+            && signal == Some(crate::IntegritySignal::Challenge);
         if self.previous_error.is_some()
-            || !matches!(
-                failure,
-                Failure::IntegrityUnknown | Failure::IntegrityUnavailable
-            )
+            || !(site_check
+                || matches!(
+                    failure,
+                    Failure::IntegrityUnknown | Failure::IntegrityUnavailable
+                ))
         {
             return false;
         }
@@ -1615,6 +1619,55 @@ mod tests {
         assert!(!gate.started(MAX_NAVIGATION_IDS as u64));
         assert!(!gate.has_started());
         assert_eq!(gate.seen_ids.len(), MAX_NAVIGATION_IDS);
+    }
+
+    #[test]
+    fn only_one_site_initiated_popout_response_can_finish_a_check() {
+        use crate::IntegritySignal::{Challenge, ExplicitDenial, ExplicitFailure};
+        for page in [SourcePage::FullChannel, SourcePage::PopoutChat] {
+            let mut tracker = Tracker::new(2, "test".into(), "top".into(), page);
+            tracker.set_trigger(100_000.0).unwrap();
+            let observe = |tracker: &mut Tracker, id: &str, offset: f64| {
+                let mut request = req(id, 101.0 + offset);
+                request.document_url = page.url("test").unwrap();
+                request.timestamp += offset;
+                tracker.request(2, request).unwrap();
+                let mut response = resp(id, Some(false));
+                response.timestamp += offset;
+                tracker.response(2, response).unwrap();
+                let mut done = finish(id);
+                done.timestamp += offset;
+                tracker.finished(2, done).unwrap();
+                tracker.take_ready().unwrap().unwrap()
+            };
+            let first = observe(&mut tracker, "initial", 0.0);
+            for signal in [ExplicitDenial, ExplicitFailure] {
+                assert!(!tracker.await_site_response(
+                    2,
+                    &first.id,
+                    Failure::IntegrityDenied,
+                    Some(signal)
+                ));
+            }
+            let waiting = tracker.await_site_response(
+                2,
+                &first.id,
+                Failure::IntegrityDenied,
+                Some(Challenge),
+            );
+            assert_eq!(waiting, page == SourcePage::PopoutChat);
+            if waiting {
+                assert!(tracker.take_ready().unwrap().is_none());
+                let next = observe(&mut tracker, "site", 1.0);
+                assert!(tracker.complete_body(2, &next.id).is_ok());
+                assert!(!tracker.await_site_response(
+                    2,
+                    &next.id,
+                    Failure::IntegrityDenied,
+                    Some(Challenge)
+                ));
+            }
+        }
     }
 
     #[test]
