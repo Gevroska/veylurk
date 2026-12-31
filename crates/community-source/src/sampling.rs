@@ -364,6 +364,8 @@ impl Schedule {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Provenance {
+    #[serde(default)]
+    pub site_check_completed: bool,
     pub request_after_trigger_verified: bool,
     pub request_after_trigger_ms: Option<f64>,
     pub request_to_response_ms: Option<f64>,
@@ -791,6 +793,13 @@ impl Tracker {
             selection: candidate.selection.clone(),
             status: r.status,
             provenance: Provenance {
+                site_check_completed: matches!(
+                    self.deferred_error(),
+                    Some((
+                        Failure::IntegrityDenied,
+                        Some(crate::IntegritySignal::Challenge)
+                    ))
+                ),
                 request_after_trigger_verified: true,
                 request_after_trigger_ms: finite((candidate.wall_time - trigger) * 1000.0),
                 request_to_response_ms: finite(
@@ -1659,7 +1668,13 @@ mod tests {
             if waiting {
                 assert!(tracker.take_ready().unwrap().is_none());
                 let next = observe(&mut tracker, "site", 1.0);
-                assert!(tracker.complete_body(2, &next.id).is_ok());
+                assert!(
+                    tracker
+                        .complete_body(2, &next.id)
+                        .unwrap()
+                        .provenance
+                        .site_check_completed
+                );
                 assert!(!tracker.await_site_response(
                     2,
                     &next.id,

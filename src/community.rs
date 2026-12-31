@@ -59,6 +59,8 @@ pub struct Status {
     pub next_due_at_utc: Option<String>,
     pub last_received_at_utc: Option<String>,
     pub last_received_channel: Option<String>,
+    /// Committed receipts following first-party verification since startup.
+    pub site_checks_completed: u64,
     pub selected_channels: usize,
     pub delayed_channels: usize,
     pub global_start_gap_seconds: u64,
@@ -349,6 +351,7 @@ impl Community {
             next_due_at_utc: None,
             last_received_at_utc: None,
             last_received_channel: None,
+            site_checks_completed: 0,
             selected_channels: 0,
             delayed_channels: 0,
             global_start_gap_seconds: START_GAP.as_secs(),
@@ -1273,6 +1276,7 @@ impl Coordinator {
             return Err(StoreError::Invalid);
         };
         let receipt_ms = sample.received_at_unix_ms;
+        let site_check_completed = sample.provenance.site_check_completed;
         let received_at_utc = chrono::DateTime::from_timestamp_millis(receipt_ms)
             .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true));
         let count = sample.members.len();
@@ -1322,6 +1326,9 @@ impl Coordinator {
             }
         }
         status.last_received_at_utc = received_at_utc.clone();
+        if site_check_completed {
+            status.site_checks_completed = status.site_checks_completed.saturating_add(1);
+        }
         status.last_received_channel = Some(pending.channel.clone());
         status.last_returned_accounts = Some(count);
         status.last_error = self.persisted_pause.map(|reason| reason.code());

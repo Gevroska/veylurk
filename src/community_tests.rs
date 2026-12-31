@@ -232,6 +232,24 @@ fn neutral_rechecks_are_capped_at_eight_hours() {
 }
 
 #[tokio::test]
+async fn only_committed_site_checks_advance_the_recovery_counter() {
+    for (checked, valid) in [(true, true), (true, false), (false, true)] {
+        let (_dir, _store, mut runner) = pending_fixture().await;
+        let mut sample = source_sample();
+        sample.received_at_unix_ms = Utc::now().timestamp_millis();
+        sample.provenance.site_check_completed = checked;
+        if !valid {
+            sample.http_status = 403;
+        }
+        runner.finish_success(sample).await.unwrap();
+        assert_eq!(
+            runner.service.status.read().await.site_checks_completed,
+            u64::from(checked && valid)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_verified_success_clears_the_integrity_recheck() {
     let (_dir, store, mut runner) = pending_fixture().await;
     runner.settings.enabled = true;
